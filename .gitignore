@@ -1,0 +1,9 @@
+# macOS
+.DS_Store
+
+# Build artifacts
+*.dll
+*.so
+*.dylib
+*.obj
+*.o

@@ -1,0 +1,415 @@
+// ============================================================================
+// Reward/Risk Bracket Orders
+// ============================================================================
+//
+// Sierra Chart ACSIL Study.
+//
+// Zweck:
+//   Liest das Reward/Risk-Tool (Chart Drawing) von Sierra Chart aus und
+//   bestimmt daraus:
+//     - Stop Loss  = s_UseTool::BeginValue (Begin Anchor)
+//     - Entry      = s_UseTool::EndValue   (End Anchor)
+//     - Target     = s_UseTool::ThirdValue (Third Anchor)
+//
+//   Sobald auf dem Chart ein aktiviertes Reward/Risk-Tool vorhanden ist,
+//   erscheinen im Kontextmenu (Rechtsklick) des Charts vier neue Eintraege:
+//     - RR Auto Size: Buy Limit Bracket
+//     - RR Auto Size: Buy Stop Limit Bracket
+//     - RR Auto Size: Sell Limit Bracket
+//     - RR Auto Size: Sell Stop Limit Bracket
+//
+//   Beim Anklicken eines Eintrags wird die Positionsgroesse berechnet:
+//        Positionsgroesse = Maximaler Verlust / |Entry - Stop Loss|
+//   und der Trade als Bracket-Order (Entry + Stop + Target) ausgeloest.
+//
+//   Zusaetzlich:
+//     - Eingabefeld "Maximum Position Size" begrenzt die Positionsgroesse.
+//     - Cross-Trading wird unterstuetzt: Ist unter Chart >> Chart Settings
+//       ein "Trade and Current Quote Symbol" gesetzt (z.B. Chart = ES,
+//       Handel = MES), werden Tick Size und Currency Value per Tick des
+//       gehandelten Symbols verwendet und die Order geht automatisch an
+//       dieses Symbol.
+//
+// Wichtig:
+//   - Fuer die Orderausfuehrung muessen aktiviert sein:
+//        Trade >> Auto Trading Enabled - Global
+//        Trade >> Auto Trading Enabled - Chart
+//   - Ohne "Send Orders To Trade Service" laufen die Orders in der
+//     Sierra Chart Simulation.
+//
+// Build:  Datei in den Ordner "ACS_Source" der Sierra-Chart-Installation
+//         kopieren, dann in Sierra Chart: Analysis >> Build Custom Studies
+//         DLL >> File >> Select Files >> Build >> Remote Build.
+// ============================================================================
+
+#include "sierrachart.h"
+#include <math.h>
+
+SCDLLName("RewardRisk Bracket Orders")
+
+// ----------------------------------------------------------------------------
+// Liefert das Reward/Risk-Tool des Charts.
+// Bevorzugt das aktuell ausgewaehlte Drawing; falls keines ausgewaehlt ist,
+// wird das zuletzt gezeichnete/geaenderte Reward/Risk-Tool verwendet.
+// Rueckgabe: true wenn ein Reward/Risk-Tool gefunden wurde.
+//
+// Hinweis: sc.GetSelectedUserDrawnDrawingFromChart() ist eine neuere
+// ACSIL-Funktion. Falls die eigene Sierra-Chart-Version aelter ist und der
+// Build hier fehlschlaegt, kann der erste Block (ausgewaehltes Drawing)
+// einfach auskommentiert werden; der Fallback unten reicht aus.
+// ----------------------------------------------------------------------------
+static bool GetRewardRiskTool(SCStudyInterfaceRef sc, s_UseTool& Tool)
+{
+    // 1) Aktuell ausgewaehltes Drawing, falls es ein Reward/Risk-Tool ist.
+    s_UseTool Selected;
+    Selected.DrawingType = DRAWING_UNKNOWN;
+
+    if (sc.GetSelectedUserDrawnDrawingFromChart(sc.ChartNumber, Selected) != 0
+        && Selected.DrawingType == DRAWING_REWARD_RISK)
+    {
+        Tool = Selected;
+        return true;
+    }
+
+    // 2) Fallback: das zuletzt hinzugefuegte/geaenderte Reward/Risk-Tool.
+    //    DrawingIndex -1 = zuletzt hinzugefuegt/geaendert.
+    return (sc.GetUserDrawnChartDrawing(sc.ChartNumber, DRAWING_REWARD_RISK, Tool, -1) != 0);
+}
+
+// ----------------------------------------------------------------------------
+// Ermittelt das tatsaechlich gehandelte Symbol (Cross-Trading) sowie dessen
+// Tick Size und Currency Value per Tick.
+//
+// Cross-Trading: In Chart >> Chart Settings kann unter "Trade and Current
+// Quote Symbol" ein anderes Symbol als das Chart-Symbol hinterlegt werden
+// (z.B. Chart = ES, Handel = MES). Dieses Symbol verwendet Sierra Chart fuer
+// alle Trading-Funktionen automatisch. Fuer die Positionsgroessen-Berechnung
+// muessen daher Tick Size und Currency Value per Tick des GEHANDELTEN Symbols
+// verwendet werden (MES statt ES).
+// ----------------------------------------------------------------------------
+static void GetTradeSymbolSettings(SCStudyInterfaceRef sc, SCString& TradeSymbol,
+                                   double& TickSizeOut, double& CurrencyValuePerTickOut)
+{
+    // Das tatsaechlich gehandelte Symbol: das "Trade and Current Quote
+    // Symbol" (Cross-Trading), falls gesetzt, sonst das Chart-Symbol.
+    TradeSymbol = sc.GetRealTimeSymbol();
+
+    TickSizeOut = sc.GetSymbolDataValue(SYMBOL_DATA_TICK_SIZE, TradeSymbol);
+    CurrencyValuePerTickOut = sc.GetSymbolDataValue(SYMBOL_DATA_CURRENCY_VALUE_PER_TICK, TradeSymbol);
+
+    // Fallback auf die Chart-Symbol-Werte, falls fuer das Handelssymbol
+    // keine Werte ermittelt werden konnten.
+    if (TickSizeOut <= 0.0)
+        TickSizeOut = sc.TickSize;
+    if (CurrencyValuePerTickOut <= 0.0)
+        CurrencyValuePerTickOut = sc.CurrencyValuePerTick;
+}
+
+// ----------------------------------------------------------------------------
+// Baut die Bracket-Order und sendet sie ab.
+//   Action: 1 = Buy Limit, 2 = Buy Stop Limit, 3 = Sell Limit, 4 = Sell Stop Limit
+// ----------------------------------------------------------------------------
+static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
+                               float MaxLoss, const char* TradeAccount,
+                               int TimeInForceIndex, int RoundDown,
+                               int StopLimitOffsetTicks, int MaxQuantity)
+{
+    // 1) Entry / Stop / Target aus dem Reward/Risk-Tool lesen.
+    s_UseTool Tool;
+    if (!GetRewardRiskTool(sc, Tool))
+    {
+        SCString msg;
+        msg.Format("Reward/Risk Bracket Orders: Kein Reward/Risk-Tool auf dem Chart gefunden.");
+        sc.AddMessageToLog(msg, 1);
+        return;
+    }
+
+    float EntryPrice  = Tool.EndValue;    // Entry
+    float StopPrice   = Tool.BeginValue;  // Stop Loss
+    float TargetPrice = Tool.ThirdValue;  // Target
+
+    bool IsBuy = (Action == 1 || Action == 2);
+
+    // 2) Richtung/Geometrie pruefen.
+    if (IsBuy)
+    {
+        if (!(StopPrice < EntryPrice && TargetPrice > EntryPrice))
+        {
+            SCString msg;
+            msg.Format("Reward/Risk Bracket Orders: Fuer einen KAUF muss gelten Stop < Entry < Target. Zeichnung pruefen.");
+            sc.AddMessageToLog(msg, 1);
+            return;
+        }
+    }
+    else
+    {
+        if (!(StopPrice > EntryPrice && TargetPrice < EntryPrice))
+        {
+            SCString msg;
+            msg.Format("Reward/Risk Bracket Orders: Fuer einen VERKAUF muss gelten Target < Entry < Stop. Zeichnung pruefen.");
+            sc.AddMessageToLog(msg, 1);
+            return;
+        }
+    }
+
+    // 3) Positionsgroesse aus maximalem Verlust berechnen.
+    //    Wichtig: Tick Size und Currency Value per Tick des GEHANDELTEN
+    //    Symbols verwenden (Cross-Trading, z.B. Chart ES / Handel MES).
+    SCString TradeSymbol;
+    double TickSizeForTrade = 0.0;
+    double CurrencyValuePerTickForTrade = 0.0;
+    GetTradeSymbolSettings(sc, TradeSymbol, TickSizeForTrade, CurrencyValuePerTickForTrade);
+
+    float RiskPerUnitInPrice = fabsf(EntryPrice - StopPrice);
+
+    double RiskPerUnitInCurrency = 0.0;
+    if (TickSizeForTrade > 0.0)
+        RiskPerUnitInCurrency = (RiskPerUnitInPrice / TickSizeForTrade) * CurrencyValuePerTickForTrade;
+    else
+        RiskPerUnitInCurrency = RiskPerUnitInPrice; // Fallback: 1 Waehrungseinheit je Preiseinheit
+
+    if (RiskPerUnitInCurrency <= 0.0)
+    {
+        SCString msg;
+        msg.Format("Reward/Risk Bracket Orders: Risiko je Einheit ist 0. Stop Loss und Entry pruefen.");
+        sc.AddMessageToLog(msg, 1);
+        return;
+    }
+
+    float RawQuantity = MaxLoss / RiskPerUnitInCurrency;
+    int Quantity = 0;
+    if (RoundDown)
+        Quantity = (int)floorf(RawQuantity);
+    else
+        Quantity = (int)floorf(RawQuantity + 0.5f);
+
+    if (Quantity < 1)
+    {
+        SCString msg;
+        msg.Format("Reward/Risk Bracket Orders: Berechnete Menge ist kleiner als 1 (%.3f). Maximalen Verlust erhoehen oder Stop/Entry-Risiko verringern.", RawQuantity);
+        sc.AddMessageToLog(msg, 1);
+        return;
+    }
+
+    // Maximalwert fuer die Positionsgroesse (0 = keine Begrenzung).
+    bool QuantityCapped = false;
+    if (MaxQuantity > 0 && Quantity > MaxQuantity)
+    {
+        Quantity = MaxQuantity;
+        QuantityCapped = true;
+    }
+
+    // 4) Order zusammenbauen.
+    s_SCNewOrder NewOrder;
+    NewOrder.OrderQuantity = (unsigned int)Quantity;
+    NewOrder.TimeInForce   = (TimeInForceIndex == 0) ? SCT_TIF_DAY : SCT_TIF_GOOD_TILL_CANCELED;
+
+    if (TradeAccount != NULL && TradeAccount[0] != '\0')
+        NewOrder.TradeAccount = TradeAccount;
+
+    // Entry-Order-Typ.
+    switch (Action)
+    {
+        case 1: // Buy Limit
+            NewOrder.OrderType = SCT_ORDERTYPE_LIMIT;
+            NewOrder.Price1 = EntryPrice;
+            break;
+
+        case 2: // Buy Stop Limit
+            NewOrder.OrderType = SCT_ORDERTYPE_STOP_LIMIT;
+            NewOrder.Price1 = EntryPrice;                                         // Stop (Trigger)
+            NewOrder.Price2 = EntryPrice + StopLimitOffsetTicks * TickSizeForTrade; // Limit
+            break;
+
+        case 3: // Sell Limit
+            NewOrder.OrderType = SCT_ORDERTYPE_LIMIT;
+            NewOrder.Price1 = EntryPrice;
+            break;
+
+        case 4: // Sell Stop Limit
+            NewOrder.OrderType = SCT_ORDERTYPE_STOP_LIMIT;
+            NewOrder.Price1 = EntryPrice;                                         // Stop (Trigger)
+            NewOrder.Price2 = EntryPrice - StopLimitOffsetTicks * TickSizeForTrade; // Limit
+            break;
+
+        default:
+            return;
+    }
+
+    // Bracket: angehaengter Stop Loss und Target (als echte Preise).
+    NewOrder.Stop1Price               = StopPrice;
+    NewOrder.Target1Price             = TargetPrice;
+    NewOrder.AttachedOrderStop1Type   = SCT_ORDERTYPE_STOP;   // Standard, zur Klarheit gesetzt
+    NewOrder.AttachedOrderTarget1Type = SCT_ORDERTYPE_LIMIT;  // Standard, zur Klarheit gesetzt
+
+    // 5) Absenden.
+    int Result = 0;
+    if (IsBuy)
+        Result = sc.BuyEntry(NewOrder);
+    else
+        Result = sc.SellEntry(NewOrder);
+
+    if (Result > 0)
+    {
+        const char* ActionName =
+            (Action == 1) ? "Buy Limit" :
+            (Action == 2) ? "Buy Stop Limit" :
+            (Action == 3) ? "Sell Limit" : "Sell Stop Limit";
+
+        SCString msg;
+        msg.Format("Reward/Risk Bracket Orders: %s | Symbol=%s | Menge=%d%s | Entry=%.5f | Stop=%.5f | Target=%.5f | Risiko/Einheit=%.2f | Max. Verlust=%.2f",
+                   ActionName, TradeSymbol.GetChars(), Quantity,
+                   QuantityCapped ? " (begrenzt)" : "",
+                   EntryPrice, StopPrice, TargetPrice,
+                   RiskPerUnitInCurrency, MaxLoss);
+        sc.AddMessageToLog(msg, 1);
+    }
+    else
+    {
+        const char* ErrorText = sc.GetTradingErrorTextMessage(Result);
+
+        SCString msg;
+        msg.Format("Reward/Risk Bracket Orders: Order ignoriert (Code %d): %s",
+                   Result, (ErrorText != NULL) ? ErrorText : "Unbekannter Fehler");
+        sc.AddMessageToLog(msg, 1);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Study-Funktion
+// ----------------------------------------------------------------------------
+SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
+{
+    SCInputRef Input_MaxLoss              = sc.Input[0];
+    SCInputRef Input_TradeAccount         = sc.Input[1];
+    SCInputRef Input_TimeInForce          = sc.Input[2];
+    SCInputRef Input_SendToTradeService   = sc.Input[3];
+    SCInputRef Input_RoundDown            = sc.Input[4];
+    SCInputRef Input_StopLimitOffsetTicks = sc.Input[5];
+    SCInputRef Input_MaxQuantity          = sc.Input[6];
+
+    if (sc.SetDefaults)
+    {
+        sc.GraphName = "Reward/Risk Bracket Orders";
+
+        sc.StudyDescription =
+            "Liest das Reward/Risk-Tool von Sierra Chart aus und bestimmt daraus Stop Loss, "
+            "Entry und Target. Solange ein Reward/Risk-Tool auf dem Chart aktiv ist, erscheinen "
+            "im Kontextmenu die Eintraege Buy Limit, Buy Stop Limit, Sell Limit und Sell Stop Limit. "
+            "Beim Anklicken wird die Positionsgroesse (Maximaler Verlust / |Entry - Stop|) berechnet "
+            "und der Trade als Bracket-Order ausgeloest.";
+
+        sc.AutoLoop    = 1;
+        sc.GraphRegion = 0;
+
+        // Wichtig: Sierra Chart begrenzt die maximale Positionsgroesse beim
+        // Auto Trading standardmaessig auf 1 Kontrakt (sc.MaximumPositionAllowed = 1).
+        // Ein grosser Standardwert verhindert, dass groessere Orders abgelehnt werden.
+        sc.MaximumPositionAllowed = 1000000;
+
+        Input_MaxLoss.Name = "Maximum Loss (Currency)";
+        Input_MaxLoss.SetFloat(500.0f);
+        Input_MaxLoss.SetFloatLimits(0.01f, 1000000000.0f);
+
+        Input_TradeAccount.Name = "Trade Account (blank = chart account)";
+        Input_TradeAccount.SetString("");
+
+        Input_TimeInForce.Name = "Time In Force";
+        Input_TimeInForce.SetCustomInputStrings("Day;Good Till Canceled");
+        Input_TimeInForce.SetCustomInputIndex(1);
+
+        Input_SendToTradeService.Name = "Send Orders To Trade Service";
+        Input_SendToTradeService.SetYesNo(0);
+
+        Input_RoundDown.Name = "Round Quantity Down";
+        Input_RoundDown.SetYesNo(1);
+
+        Input_StopLimitOffsetTicks.Name = "Stop Limit Offset (Ticks)";
+        Input_StopLimitOffsetTicks.SetInt(0);
+        Input_StopLimitOffsetTicks.SetIntLimits(0, 100000);
+
+        Input_MaxQuantity.Name = "Maximum Position Size (0 = unlimited)";
+        Input_MaxQuantity.SetInt(0);
+        Input_MaxQuantity.SetIntLimits(0, 1000000);
+
+        return;
+    }
+
+    // Trading-Verhalten.
+    sc.AllowOnlyOneTradePerBar = 0;
+    sc.SendOrdersToTradeService = Input_SendToTradeService.GetYesNo();
+
+    // Maximal zulaessige Positionsgroesse. Standard ist 1 Kontrakt. Wir koppeln
+    // sie an die Eingabe "Maximum Position Size" (0 = unbegrenzt -> grosser Wert),
+    // damit auch groessere Positionsgroessen gehandelt werden koennen.
+    int MaxQuantitySetting = Input_MaxQuantity.GetInt();
+    sc.MaximumPositionAllowed = (MaxQuantitySetting > 0) ? MaxQuantitySetting : 1000000;
+
+    // Persistente Menu-IDs (je Chart/Study-Instanz).
+    int& MenuID_BuyLimit      = sc.GetPersistentInt(1);
+    int& MenuID_BuyStopLimit  = sc.GetPersistentInt(2);
+    int& MenuID_SellLimit     = sc.GetPersistentInt(3);
+    int& MenuID_SellStopLimit = sc.GetPersistentInt(4);
+    int& WasRewardRiskPresent = sc.GetPersistentInt(5);
+
+    // Kontextmenu-Eintraege einmalig hinzufuegen (idempotent: gleicher Text -> gleiche ID).
+    if (MenuID_BuyLimit <= 0)
+        MenuID_BuyLimit = sc.AddACSChartShortcutMenuItem(sc.ChartNumber, "RR Auto Size: Buy Limit Bracket");
+    if (MenuID_BuyStopLimit <= 0)
+        MenuID_BuyStopLimit = sc.AddACSChartShortcutMenuItem(sc.ChartNumber, "RR Auto Size: Buy Stop Limit Bracket");
+    if (MenuID_SellLimit <= 0)
+        MenuID_SellLimit = sc.AddACSChartShortcutMenuItem(sc.ChartNumber, "RR Auto Size: Sell Limit Bracket");
+    if (MenuID_SellStopLimit <= 0)
+        MenuID_SellStopLimit = sc.AddACSChartShortcutMenuItem(sc.ChartNumber, "RR Auto Size: Sell Stop Limit Bracket");
+
+    // Beim Entfernen der Study die Menu-Eintraege wieder entfernen.
+    if (sc.LastCallToFunction)
+    {
+        sc.RemoveACSChartShortcutMenuItem(sc.ChartNumber, MenuID_BuyLimit);
+        sc.RemoveACSChartShortcutMenuItem(sc.ChartNumber, MenuID_BuyStopLimit);
+        sc.RemoveACSChartShortcutMenuItem(sc.ChartNumber, MenuID_SellLimit);
+        sc.RemoveACSChartShortcutMenuItem(sc.ChartNumber, MenuID_SellStopLimit);
+        return;
+    }
+
+    // Ein-/Ausblenden nur auf dem letzten Balken (einmal je Chart-Update) und
+    // nur wenn sich der Zustand geaendert hat.
+    if (sc.Index == sc.ArraySize - 1)
+    {
+        s_UseTool ProbeTool;
+        bool HasRewardRiskTool =
+            (sc.GetUserDrawnChartDrawing(sc.ChartNumber, DRAWING_REWARD_RISK, ProbeTool, 0) != 0);
+
+        int PresentNow = HasRewardRiskTool ? 1 : 0;
+        if (PresentNow != WasRewardRiskPresent)
+        {
+            sc.SetACSChartShortcutMenuItemDisplayed(sc.ChartNumber, MenuID_BuyLimit, HasRewardRiskTool);
+            sc.SetACSChartShortcutMenuItemDisplayed(sc.ChartNumber, MenuID_BuyStopLimit, HasRewardRiskTool);
+            sc.SetACSChartShortcutMenuItemDisplayed(sc.ChartNumber, MenuID_SellLimit, HasRewardRiskTool);
+            sc.SetACSChartShortcutMenuItemDisplayed(sc.ChartNumber, MenuID_SellStopLimit, HasRewardRiskTool);
+
+            WasRewardRiskPresent = PresentNow;
+        }
+    }
+
+    // Klick auf einen Kontextmenu-Eintrag verarbeiten.
+    if (sc.MenuEventID != 0)
+    {
+        int Action = 0;
+        if (sc.MenuEventID == MenuID_BuyLimit) Action = 1;
+        else if (sc.MenuEventID == MenuID_BuyStopLimit) Action = 2;
+        else if (sc.MenuEventID == MenuID_SellLimit) Action = 3;
+        else if (sc.MenuEventID == MenuID_SellStopLimit) Action = 4;
+
+        if (Action != 0)
+        {
+            SubmitBracketOrder(sc, Action,
+                               Input_MaxLoss.GetFloat(),
+                               Input_TradeAccount.GetString(),
+                               Input_TimeInForce.GetIndex(),
+                               Input_RoundDown.GetYesNo(),
+                               Input_StopLimitOffsetTicks.GetInt(),
+                               Input_MaxQuantity.GetInt());
+        }
+    }
+}
