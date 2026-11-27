@@ -24,6 +24,7 @@
 //
 //   Zusaetzlich:
 //     - Eingabefeld "Maximum Position Size" begrenzt die Positionsgroesse.
+//     - Telegram-Benachrichtigung beim Ausloesen (Fill) von Entry/Stop/Target.
 //     - Cross-Trading wird unterstuetzt: Ist unter Chart >> Chart Settings
 //       ein "Trade and Current Quote Symbol" gesetzt (z.B. Chart = ES,
 //       Handel = MES), werden Tick Size und Currency Value per Tick des
@@ -103,6 +104,147 @@ static void GetTradeSymbolSettings(SCStudyInterfaceRef sc, SCString& TradeSymbol
         TickSizeOut = sc.TickSize;
     if (CurrencyValuePerTickOut <= 0.0)
         CurrencyValuePerTickOut = sc.CurrencyValuePerTick;
+}
+
+// ----------------------------------------------------------------------------
+// Escaped einen Text fuer die Einbettung in einen JSON-String
+// (Backslash, Anfuehrungszeichen, Zeilenumbruch, Carriage Return, Tabulator).
+// ----------------------------------------------------------------------------
+static SCString JsonEscape(const SCString& Text)
+{
+    SCString Out;
+    const char* P = Text.GetChars();
+
+    if (P != NULL)
+    {
+        while (*P != '\0')
+        {
+            char Tmp[2];
+            Tmp[0] = *P;
+            Tmp[1] = '\0';
+
+            switch (*P)
+            {
+                case '\\': Out += "\\\\"; break;
+                case '"':  Out += "\\\""; break;
+                case '\n': Out += "\\n";  break;
+                case '\r': Out += "\\r";  break;
+                case '\t': Out += "\\t";  break;
+                default:   Out += Tmp;    break;
+            }
+
+            ++P;
+        }
+    }
+
+    return Out;
+}
+
+// ----------------------------------------------------------------------------
+// Sendet eine Nachricht ueber die Telegram-Bot-API (sendMessage).
+//   BotToken: Token von @BotFather (z.B. "123456:ABC...")
+//   ChatID:   Ziel-Chat (numerische ID oder @channelname)
+// ----------------------------------------------------------------------------
+static void SendTelegramMessage(SCStudyInterfaceRef sc,
+                                const char* BotToken,
+                                const char* ChatID,
+                                const SCString& Text)
+{
+    SCString URL;
+    URL.Format("https://api.telegram.org/bot%s/sendMessage", BotToken);
+
+    SCString Body;
+    Body.Format("{\"chat_id\":\"%s\",\"text\":\"%s\"}",
+                ChatID, JsonEscape(Text).GetChars());
+
+    n_ACSIL::s_HTTPHeader Header;
+    Header.Name  = "Content-Type";
+    Header.Value = "application/json";
+
+    int Result = sc.MakeHTTPPOSTRequest(URL, Body, &Header, 1);
+
+    SCString Msg;
+    Msg.Format("Reward/Risk Bracket Orders: Telegram sendMessage Result=%d", Result);
+    sc.AddMessageToLog(Msg, 1);
+}
+
+// ----------------------------------------------------------------------------
+// Prueft, ob die gemerkten Entry-/Stop-/Target-Orders gefuellt wurden und
+// sendet in diesem Fall eine Telegram-Nachricht. Wird nur auf dem letzten
+// Balken aufgerufen, damit bei Voll-Recalc nicht mehrfach geprueft wird.
+//
+// Persistente Ints:
+//   10 = EntryInternalOrderID     13 = bereits gemeldete Entry-ID
+//   11 = StopInternalOrderID      14 = bereits gemeldete Stop-ID
+//   12 = TargetInternalOrderID    15 = bereits gemeldete Target-ID
+//   16 = Seite (1 = Long, 0 = Short)
+// ----------------------------------------------------------------------------
+static SCString GetOrderSymbolForMessage(SCStudyInterfaceRef sc, const s_SCTradeOrder& Order)
+{
+    SCString Sym = Order.Symbol;
+    if (Sym.GetLength() == 0)
+        Sym = sc.GetRealTimeSymbol();
+    return Sym;
+}
+
+static void CheckForOrderFills(SCStudyInterfaceRef sc,
+                               const char* BotToken,
+                               const char* ChatID,
+                               int NotifyEntry, int NotifyStop, int NotifyTarget)
+{
+    int& EntryOrderID   = sc.GetPersistentInt(10);
+    int& StopOrderID    = sc.GetPersistentInt(11);
+    int& TargetOrderID  = sc.GetPersistentInt(12);
+    int& NotifiedEntry  = sc.GetPersistentInt(13);
+    int& NotifiedStop   = sc.GetPersistentInt(14);
+    int& NotifiedTarget = sc.GetPersistentInt(15);
+    int& SideIsLong     = sc.GetPersistentInt(16);
+
+    const char* Side = SideIsLong ? "Long" : "Short";
+
+    s_SCTradeOrder Order;
+
+    if (NotifyEntry && EntryOrderID > 0
+        && sc.GetOrderByOrderID(EntryOrderID, Order) != SCTRADING_ORDER_ERROR
+        && Order.OrderStatusCode == SCT_OSC_FILLED
+        && NotifiedEntry != EntryOrderID)
+    {
+        NotifiedEntry = EntryOrderID;
+
+        SCString Text;
+        Text.Format("[RR Bracket] ENTRY gefuellt\nSymbol: %s\nSeite: %s\nMenge: %d\nFill: %.5f",
+                    GetOrderSymbolForMessage(sc, Order).GetChars(), Side,
+                    Order.FilledQuantity, Order.AvgFillPrice);
+        SendTelegramMessage(sc, BotToken, ChatID, Text);
+    }
+
+    if (NotifyStop && StopOrderID > 0
+        && sc.GetOrderByOrderID(StopOrderID, Order) != SCTRADING_ORDER_ERROR
+        && Order.OrderStatusCode == SCT_OSC_FILLED
+        && NotifiedStop != StopOrderID)
+    {
+        NotifiedStop = StopOrderID;
+
+        SCString Text;
+        Text.Format("[RR Bracket] STOP-LOSS ausgeloest\nSymbol: %s\nSeite: %s\nMenge: %d\nFill: %.5f",
+                    GetOrderSymbolForMessage(sc, Order).GetChars(), Side,
+                    Order.FilledQuantity, Order.AvgFillPrice);
+        SendTelegramMessage(sc, BotToken, ChatID, Text);
+    }
+
+    if (NotifyTarget && TargetOrderID > 0
+        && sc.GetOrderByOrderID(TargetOrderID, Order) != SCTRADING_ORDER_ERROR
+        && Order.OrderStatusCode == SCT_OSC_FILLED
+        && NotifiedTarget != TargetOrderID)
+    {
+        NotifiedTarget = TargetOrderID;
+
+        SCString Text;
+        Text.Format("[RR Bracket] TARGET erreicht\nSymbol: %s\nSeite: %s\nMenge: %d\nFill: %.5f",
+                    GetOrderSymbolForMessage(sc, Order).GetChars(), Side,
+                    Order.FilledQuantity, Order.AvgFillPrice);
+        SendTelegramMessage(sc, BotToken, ChatID, Text);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -251,6 +393,17 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
 
     if (Result > 0)
     {
+        // Order-IDs merken (fuer die Telegram-Fill-Benachrichtigung).
+        // Beim Absenden einer neuen Bracket werden die gemeldeten IDs
+        // zurueckgesetzt, damit die neue Bracket wieder frisch benachrichtigt.
+        sc.GetPersistentInt(10) = NewOrder.InternalOrderID;
+        sc.GetPersistentInt(11) = NewOrder.Stop1InternalOrderID;
+        sc.GetPersistentInt(12) = NewOrder.Target1InternalOrderID;
+        sc.GetPersistentInt(13) = 0;              // NotifiedEntry zuruecksetzen
+        sc.GetPersistentInt(14) = 0;              // NotifiedStop zuruecksetzen
+        sc.GetPersistentInt(15) = 0;              // NotifiedTarget zuruecksetzen
+        sc.GetPersistentInt(16) = IsBuy ? 1 : 0;  // Seite merken (Long/Short)
+
         const char* ActionName =
             (Action == 1) ? "Buy Limit" :
             (Action == 2) ? "Buy Stop Limit" :
@@ -287,6 +440,12 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
     SCInputRef Input_RoundDown            = sc.Input[4];
     SCInputRef Input_StopLimitOffsetTicks = sc.Input[5];
     SCInputRef Input_MaxQuantity          = sc.Input[6];
+    SCInputRef Input_SendTelegram         = sc.Input[7];
+    SCInputRef Input_TelegramBotToken     = sc.Input[8];
+    SCInputRef Input_TelegramChatID       = sc.Input[9];
+    SCInputRef Input_NotifyEntryFill      = sc.Input[10];
+    SCInputRef Input_NotifyStopFill       = sc.Input[11];
+    SCInputRef Input_NotifyTargetFill     = sc.Input[12];
 
     if (sc.SetDefaults)
     {
@@ -331,6 +490,24 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
         Input_MaxQuantity.Name = "Maximum Position Size (0 = unlimited)";
         Input_MaxQuantity.SetInt(0);
         Input_MaxQuantity.SetIntLimits(0, 1000000);
+
+        Input_SendTelegram.Name = "Send Telegram Notifications";
+        Input_SendTelegram.SetYesNo(0);
+
+        Input_TelegramBotToken.Name = "Telegram Bot Token";
+        Input_TelegramBotToken.SetString("");
+
+        Input_TelegramChatID.Name = "Telegram Chat ID";
+        Input_TelegramChatID.SetString("");
+
+        Input_NotifyEntryFill.Name = "Notify on Entry Fill";
+        Input_NotifyEntryFill.SetYesNo(0);
+
+        Input_NotifyStopFill.Name = "Notify on Stop Fill";
+        Input_NotifyStopFill.SetYesNo(1);
+
+        Input_NotifyTargetFill.Name = "Notify on Target Fill";
+        Input_NotifyTargetFill.SetYesNo(1);
 
         return;
     }
@@ -389,6 +566,19 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
             sc.SetACSChartShortcutMenuItemDisplayed(sc.ChartNumber, MenuID_SellStopLimit, HasRewardRiskTool);
 
             WasRewardRiskPresent = PresentNow;
+        }
+
+        // Telegram-Benachrichtigung bei Fill von Entry/Stop/Target.
+        const char* TelegramBotToken = Input_TelegramBotToken.GetString();
+        const char* TelegramChatID   = Input_TelegramChatID.GetString();
+        if (Input_SendTelegram.GetYesNo()
+            && TelegramBotToken != NULL && TelegramBotToken[0] != '\0'
+            && TelegramChatID != NULL && TelegramChatID[0] != '\0')
+        {
+            CheckForOrderFills(sc, TelegramBotToken, TelegramChatID,
+                               Input_NotifyEntryFill.GetYesNo(),
+                               Input_NotifyStopFill.GetYesNo(),
+                               Input_NotifyTargetFill.GetYesNo());
         }
     }
 

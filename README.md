@@ -47,6 +47,11 @@ Handelsparameter liest und per Kontextmenü eine risiko-gewichtete **Bracket-Ord
    Handelssymbol abgesendet (Sierra Chart nutzt dieses Symbol für alle
    Trading-Funktionen).
 
+5. **Telegram-Benachrichtigung**
+   Beim Füllen (Fill) des angehängten Stop-Loss bzw. Target (optional auch des
+   Entry) wird automatisch eine Nachricht per Telegram-Bot-API versendet –
+   siehe Abschnitt „Telegram-Benachrichtigung“.
+
 ## Eingabefelder (Study Settings)
 
 | Eingabe | Typ | Standard | Bedeutung |
@@ -58,14 +63,35 @@ Handelsparameter liest und per Kontextmenü eine risiko-gewichtete **Bracket-Ord
 | Round Quantity Down | Ja/Nein | Ja | Ja = abrunden, Nein = kaufmännisch runden |
 | Stop Limit Offset (Ticks) | Ganzzahl | 0 | Abstand der Limit- von der Trigger-Preis für Stop-Limit-Einträge |
 | Maximum Position Size (0 = unlimited) | Ganzzahl | 0 | **Maximalwert der Positionsgröße**; 0 = keine Begrenzung |
+| Send Telegram Notifications | Ja/Nein | Nein | **Master-Schalter** für die Telegram-Benachrichtigung |
+| Telegram Bot Token | Text | leer | Bot-Token von @BotFather |
+| Telegram Chat ID | Text | leer | Ziel-Chat (persönliche ID, Gruppen-ID oder @channelname) |
+| Notify on Entry Fill | Ja/Nein | Nein | Zusätzlich beim Entry-Fill benachrichtigen |
+| Notify on Stop Fill | Ja/Nein | Ja | Beim Stop-Loss-Fill benachrichtigen |
+| Notify on Target Fill | Ja/Nein | Ja | Beim Target-Fill benachrichtigen |
 
 ## Voraussetzungen für echte Orders
 
 - **Trade → Auto Trading Enabled – Global** und
   **Trade → Auto Trading Enabled – Chart** müssen aktiviert sein.
-- Ohne **Send Orders To Trade Service = Ja** laufen die Orders nur in der
-  Sierra-Chart-Simulation.
+- **Trade → Trade Simulation Mode On** muss **ausgeschaltet** sein (Live-Modus).
+- Das Study-Eingabefeld **Send Orders To Trade Service** muss **Ja** sein.
 - Das Chart muss einen ausgewählten **Trade Account** haben (Trade Window).
+
+> **Wichtig – Konsistenz:** Das Eingabefeld **Send Orders To Trade Service**
+> muss zum globalen **Trade → Trade Simulation Mode On** passen, sonst wird die
+> Order ignoriert und der **Trade Service Log** meldet:
+>
+> `SendOrdersToTradeService is not consistent with 'Trade >> Trade Simulation Mode On' setting. Order action ignored`
+>
+> | Trade Simulation Mode On | Send Orders To Trade Service | Ergebnis |
+> |---|---|---|
+> | **EIN** (Simulation) | **Nein** | Order läuft in der Simulation |
+> | **AUS** (Live) | **Ja** | Order geht an den Handels-Service |
+>
+> Beispiel: Du schaltest **Trade Simulation Mode On** aus (Live) → stelle das
+> Eingabefeld **Send Orders To Trade Service** auf **Ja**, sonst wird die Order
+> mit obiger Meldung ignoriert.
 
 ## Build & Installation
 
@@ -89,6 +115,54 @@ Handelsparameter liest und per Kontextmenü eine risiko-gewichtete **Bracket-Ord
 3. Rechtsklick auf den Chart → gewünschten Eintrag wählen
    (z. B. **RR Auto Size: Buy Limit Bracket**).
 4. Die Study meldet im **Message Log** die berechnete Menge und Preise.
+
+## Telegram-Benachrichtigung (Stop-Loss / Target)
+
+Beim **Füllen (Fill)** des angehängten Stop-Loss bzw. Target (optional auch des
+Entry) sendet die Study automatisch eine Telegram-Nachricht – z. B.:
+
+```
+[RR Bracket] STOP-LOSS ausgeloest
+Symbol: MESZ5
+Seite: Short
+Menge: 2
+Fill: 6012.25
+```
+
+### Einrichtung
+
+1. **Bot erstellen:** In Telegram mit **@BotFather** einen neuen Bot anlegen.
+   Der BotFather liefert einen **Token** (z. B. `123456789:AAE...`). Diesen in
+   das Eingabefeld **Telegram Bot Token** eintragen.
+2. **Chat-ID ermitteln:** Dem Bot einmal eine Nachricht schicken (Start-Button
+   drücken), dann im Browser aufrufen:
+
+   ```
+   https://api.telegram.org/bot<TOKEN>/getUpdates
+   ```
+
+   Im Ergebnis unter `message.chat.id` steht die Chat-ID. Alternativ liefert
+   **@userinfobot** die eigene Chat-ID. Für Gruppen/Kanäle den Bot zur Gruppe
+   bzw. als Kanal-Administrator hinzufügen und die Gruppen-/Kanal-ID verwenden
+   (oft negativ, z. B. `-1001234567890`), oder den öffentlichen
+   `@channelname`.
+3. In den Study-Einstellungen **Send Telegram Notifications = Ja** setzen und
+   die gewünschten Einzelmeldungen (Entry/Stop/Target) aktivieren.
+4. Ob der Versand klappt, zeigt der **Message Log**
+   (`Telegram sendMessage Result=…`).
+
+### Besonderheiten
+
+- Der Bot-Token ist ein **Geheimnis**: nie in den Quelltext committen, nur in
+  die Study-Einstellungen (Chartbook) eintragen.
+- Überwacht wird jeweils die **zuletzt platzierte** Bracket-Order (Entry + Stop
+  + Target). Wird eine neue Bracket abgeschickt, werden die alten IDs ersetzt.
+- Der Versand erfolgt über die native ACSIL-Funktion
+  `sc.MakeHTTPPOSTRequest()` direkt an die Telegram-Bot-API; ein separater
+  Dienst ist nicht nötig.
+- Funktioniert in **Simulation und Live** (sofern Auto Trading aktiv ist).
+- Die Nachrichten-Texte sind bewusst ohne Umlaute gehalten (ASCII), damit die
+  Quelltext-Kodierung beim Remote-Build unkritisch bleibt.
 
 ## Hinweise
 
