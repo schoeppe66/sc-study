@@ -4,42 +4,41 @@
 //
 // Sierra Chart ACSIL Study.
 //
-// Zweck:
-//   Liest das Reward/Risk-Tool (Chart Drawing) von Sierra Chart aus und
-//   bestimmt daraus:
+// Purpose:
+//   Reads the Reward/Risk tool (chart drawing) from Sierra Chart and
+//   derives from it:
 //     - Stop Loss  = s_UseTool::BeginValue (Begin Anchor)
 //     - Entry      = s_UseTool::EndValue   (End Anchor)
 //     - Target     = s_UseTool::ThirdValue (Third Anchor)
 //
-//   Sobald auf dem Chart ein aktiviertes Reward/Risk-Tool vorhanden ist,
-//   erscheinen im Kontextmenu (Rechtsklick) des Charts vier neue Eintraege:
+//   As soon as an enabled Reward/Risk tool is present on the chart,
+//   four new entries appear in the chart context menu (right-click):
 //     - RR Auto Size: Buy Limit Bracket
 //     - RR Auto Size: Buy Stop Limit Bracket
 //     - RR Auto Size: Sell Limit Bracket
 //     - RR Auto Size: Sell Stop Limit Bracket
 //
-//   Beim Anklicken eines Eintrags wird die Positionsgroesse berechnet:
-//        Positionsgroesse = Maximaler Verlust / |Entry - Stop Loss|
-//   und der Trade als Bracket-Order (Entry + Stop + Target) ausgeloest.
+//   When an entry is clicked, the position size is calculated:
+//        Position size = Maximum loss / |Entry - Stop Loss|
+//   and the trade is sent as a bracket order (Entry + Stop + Target).
 //
-//   Zusaetzlich:
-//     - Eingabefeld "Maximum Position Size" begrenzt die Positionsgroesse.
-//     - Telegram-Benachrichtigung beim Ausloesen (Fill) von Entry/Stop/Target.
-//     - Cross-Trading wird unterstuetzt: Ist unter Chart >> Chart Settings
-//       ein "Trade and Current Quote Symbol" gesetzt (z.B. Chart = ES,
-//       Handel = MES), werden Tick Size und Currency Value per Tick des
-//       gehandelten Symbols verwendet und die Order geht automatisch an
-//       dieses Symbol.
+//   Additionally:
+//     - The "Maximum Position Size" input caps the position size.
+//     - Telegram notification on fill of Entry/Stop/Target.
+//     - Cross-trading is supported: if a "Trade and Current Quote Symbol"
+//       is set under Chart >> Chart Settings (e.g. Chart = ES, Trade = MES),
+//       the tick size and currency value per tick of the traded symbol are
+//       used and the order automatically goes to that symbol.
 //
-// Wichtig:
-//   - Fuer die Orderausfuehrung muessen aktiviert sein:
+// Important:
+//   - For order execution, the following must be enabled:
 //        Trade >> Auto Trading Enabled - Global
 //        Trade >> Auto Trading Enabled - Chart
-//   - Ohne "Send Orders To Trade Service" laufen die Orders in der
-//     Sierra Chart Simulation.
+//   - Without "Send Orders To Trade Service", orders run in the
+//     Sierra Chart simulation.
 //
-// Build:  Datei in den Ordner "ACS_Source" der Sierra-Chart-Installation
-//         kopieren, dann in Sierra Chart: Analysis >> Build Custom Studies
+// Build:  Copy the file into the "ACS_Source" folder of the Sierra Chart
+//         installation, then in Sierra Chart: Analysis >> Build Custom Studies
 //         DLL >> File >> Select Files >> Build >> Remote Build.
 // ============================================================================
 
@@ -49,19 +48,19 @@
 SCDLLName("RewardRisk Bracket Orders")
 
 // ----------------------------------------------------------------------------
-// Liefert das Reward/Risk-Tool des Charts.
-// Bevorzugt das aktuell ausgewaehlte Drawing; falls keines ausgewaehlt ist,
-// wird das zuletzt gezeichnete/geaenderte Reward/Risk-Tool verwendet.
-// Rueckgabe: true wenn ein Reward/Risk-Tool gefunden wurde.
+// Returns the Reward/Risk tool of the chart.
+// Prefers the currently selected drawing; if none is selected, the most
+// recently drawn/modified Reward/Risk tool is used.
+// Returns: true if a Reward/Risk tool was found.
 //
-// Hinweis: sc.GetSelectedUserDrawnDrawingFromChart() ist eine neuere
-// ACSIL-Funktion. Falls die eigene Sierra-Chart-Version aelter ist und der
-// Build hier fehlschlaegt, kann der erste Block (ausgewaehltes Drawing)
-// einfach auskommentiert werden; der Fallback unten reicht aus.
+// Note: sc.GetSelectedUserDrawnDrawingFromChart() is a newer ACSIL function.
+// If your Sierra Chart version is older and the build fails here, the first
+// block (selected drawing) can simply be commented out; the fallback below is
+// sufficient.
 // ----------------------------------------------------------------------------
 static bool GetRewardRiskTool(SCStudyInterfaceRef sc, s_UseTool& Tool)
 {
-    // 1) Aktuell ausgewaehltes Drawing, falls es ein Reward/Risk-Tool ist.
+    // 1) The currently selected drawing, if it is a Reward/Risk tool.
     s_UseTool Selected;
     Selected.DrawingType = DRAWING_UNKNOWN;
 
@@ -72,34 +71,34 @@ static bool GetRewardRiskTool(SCStudyInterfaceRef sc, s_UseTool& Tool)
         return true;
     }
 
-    // 2) Fallback: das zuletzt hinzugefuegte/geaenderte Reward/Risk-Tool.
-    //    DrawingIndex -1 = zuletzt hinzugefuegt/geaendert.
+    // 2) Fallback: the most recently added/modified Reward/Risk tool.
+    //    DrawingIndex -1 = most recently added/modified.
     return (sc.GetUserDrawnChartDrawing(sc.ChartNumber, DRAWING_REWARD_RISK, Tool, -1) != 0);
 }
 
 // ----------------------------------------------------------------------------
-// Ermittelt das tatsaechlich gehandelte Symbol (Cross-Trading) sowie dessen
-// Tick Size und Currency Value per Tick.
+// Determines the actually traded symbol (cross-trading) as well as its
+// tick size and currency value per tick.
 //
-// Cross-Trading: In Chart >> Chart Settings kann unter "Trade and Current
-// Quote Symbol" ein anderes Symbol als das Chart-Symbol hinterlegt werden
-// (z.B. Chart = ES, Handel = MES). Dieses Symbol verwendet Sierra Chart fuer
-// alle Trading-Funktionen automatisch. Fuer die Positionsgroessen-Berechnung
-// muessen daher Tick Size und Currency Value per Tick des GEHANDELTEN Symbols
-// verwendet werden (MES statt ES).
+// Cross-trading: Under Chart >> Chart Settings, a symbol other than the chart
+// symbol can be set in "Trade and Current Quote Symbol" (e.g. Chart = ES,
+// Trade = MES). Sierra Chart automatically uses this symbol for all trading
+// functions. For the position size calculation, the tick size and currency
+// value per tick of the TRADED symbol must therefore be used (MES instead of
+// ES).
 // ----------------------------------------------------------------------------
 static void GetTradeSymbolSettings(SCStudyInterfaceRef sc, SCString& TradeSymbol,
                                    double& TickSizeOut, double& CurrencyValuePerTickOut)
 {
-    // Das tatsaechlich gehandelte Symbol: das "Trade and Current Quote
-    // Symbol" (Cross-Trading), falls gesetzt, sonst das Chart-Symbol.
+    // The actually traded symbol: the "Trade and Current Quote Symbol"
+    // (cross-trading), if set, otherwise the chart symbol.
     TradeSymbol = sc.GetRealTimeSymbol();
 
     TickSizeOut = sc.GetSymbolDataValue(SYMBOL_DATA_TICK_SIZE, TradeSymbol);
     CurrencyValuePerTickOut = sc.GetSymbolDataValue(SYMBOL_DATA_CURRENCY_VALUE_PER_TICK, TradeSymbol);
 
-    // Fallback auf die Chart-Symbol-Werte, falls fuer das Handelssymbol
-    // keine Werte ermittelt werden konnten.
+    // Fall back to the chart symbol values if no values could be determined
+    // for the trade symbol.
     if (TickSizeOut <= 0.0)
         TickSizeOut = sc.TickSize;
     if (CurrencyValuePerTickOut <= 0.0)
@@ -107,8 +106,8 @@ static void GetTradeSymbolSettings(SCStudyInterfaceRef sc, SCString& TradeSymbol
 }
 
 // ----------------------------------------------------------------------------
-// Escaped einen Text fuer die Einbettung in einen JSON-String
-// (Backslash, Anfuehrungszeichen, Zeilenumbruch, Carriage Return, Tabulator).
+// Escapes text for embedding in a JSON string
+// (backslash, double quote, newline, carriage return, tab).
 // ----------------------------------------------------------------------------
 static SCString JsonEscape(const SCString& Text)
 {
@@ -141,9 +140,9 @@ static SCString JsonEscape(const SCString& Text)
 }
 
 // ----------------------------------------------------------------------------
-// Sendet eine Nachricht ueber die Telegram-Bot-API (sendMessage).
-//   BotToken: Token von @BotFather (z.B. "123456:ABC...")
-//   ChatID:   Ziel-Chat (numerische ID oder @channelname)
+// Sends a message via the Telegram Bot API (sendMessage).
+//   BotToken: token from @BotFather (e.g. "123456:ABC...")
+//   ChatID:   target chat (numeric ID or @channelname)
 // ----------------------------------------------------------------------------
 static void SendTelegramMessage(SCStudyInterfaceRef sc,
                                 const char* BotToken,
@@ -169,15 +168,15 @@ static void SendTelegramMessage(SCStudyInterfaceRef sc,
 }
 
 // ----------------------------------------------------------------------------
-// Prueft, ob die gemerkten Entry-/Stop-/Target-Orders gefuellt wurden und
-// sendet in diesem Fall eine Telegram-Nachricht. Wird nur auf dem letzten
-// Balken aufgerufen, damit bei Voll-Recalc nicht mehrfach geprueft wird.
+// Checks whether the remembered Entry/Stop/Target orders have been filled and,
+// if so, sends a Telegram message. Called only on the last bar so that it is
+// not checked multiple times during a full recalculation.
 //
-// Persistente Ints:
-//   10 = EntryInternalOrderID     13 = bereits gemeldete Entry-ID
-//   11 = StopInternalOrderID      14 = bereits gemeldete Stop-ID
-//   12 = TargetInternalOrderID    15 = bereits gemeldete Target-ID
-//   16 = Seite (1 = Long, 0 = Short)
+// Persistent ints:
+//   10 = EntryInternalOrderID     13 = already reported Entry ID
+//   11 = StopInternalOrderID      14 = already reported Stop ID
+//   12 = TargetInternalOrderID    15 = already reported Target ID
+//   16 = Side (1 = Long, 0 = Short)
 // ----------------------------------------------------------------------------
 static SCString GetOrderSymbolForMessage(SCStudyInterfaceRef sc, const s_SCTradeOrder& Order)
 {
@@ -212,7 +211,7 @@ static void CheckForOrderFills(SCStudyInterfaceRef sc,
         NotifiedEntry = EntryOrderID;
 
         SCString Text;
-        Text.Format("[RR Bracket] ENTRY gefuellt\nSymbol: %s\nSeite: %s\nMenge: %d\nFill: %.5f",
+        Text.Format("[RR Bracket] ENTRY filled\nSymbol: %s\nSide: %s\nQuantity: %d\nFill: %.5f",
                     GetOrderSymbolForMessage(sc, Order).GetChars(), Side,
                     Order.FilledQuantity, Order.AvgFillPrice);
         SendTelegramMessage(sc, BotToken, ChatID, Text);
@@ -226,7 +225,7 @@ static void CheckForOrderFills(SCStudyInterfaceRef sc,
         NotifiedStop = StopOrderID;
 
         SCString Text;
-        Text.Format("[RR Bracket] STOP-LOSS ausgeloest\nSymbol: %s\nSeite: %s\nMenge: %d\nFill: %.5f",
+        Text.Format("[RR Bracket] STOP-LOSS triggered\nSymbol: %s\nSide: %s\nQuantity: %d\nFill: %.5f",
                     GetOrderSymbolForMessage(sc, Order).GetChars(), Side,
                     Order.FilledQuantity, Order.AvgFillPrice);
         SendTelegramMessage(sc, BotToken, ChatID, Text);
@@ -240,7 +239,7 @@ static void CheckForOrderFills(SCStudyInterfaceRef sc,
         NotifiedTarget = TargetOrderID;
 
         SCString Text;
-        Text.Format("[RR Bracket] TARGET erreicht\nSymbol: %s\nSeite: %s\nMenge: %d\nFill: %.5f",
+        Text.Format("[RR Bracket] TARGET reached\nSymbol: %s\nSide: %s\nQuantity: %d\nFill: %.5f",
                     GetOrderSymbolForMessage(sc, Order).GetChars(), Side,
                     Order.FilledQuantity, Order.AvgFillPrice);
         SendTelegramMessage(sc, BotToken, ChatID, Text);
@@ -248,7 +247,7 @@ static void CheckForOrderFills(SCStudyInterfaceRef sc,
 }
 
 // ----------------------------------------------------------------------------
-// Baut die Bracket-Order und sendet sie ab.
+// Builds the bracket order and sends it.
 //   Action: 1 = Buy Limit, 2 = Buy Stop Limit, 3 = Sell Limit, 4 = Sell Stop Limit
 // ----------------------------------------------------------------------------
 static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
@@ -256,12 +255,12 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
                                int TimeInForceIndex, int RoundDown,
                                int StopLimitOffsetTicks, int MaxQuantity)
 {
-    // 1) Entry / Stop / Target aus dem Reward/Risk-Tool lesen.
+    // 1) Read Entry / Stop / Target from the Reward/Risk tool.
     s_UseTool Tool;
     if (!GetRewardRiskTool(sc, Tool))
     {
         SCString msg;
-        msg.Format("Reward/Risk Bracket Orders: Kein Reward/Risk-Tool auf dem Chart gefunden.");
+        msg.Format("Reward/Risk Bracket Orders: No Reward/Risk tool found on the chart.");
         sc.AddMessageToLog(msg, 1);
         return;
     }
@@ -272,13 +271,13 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
 
     bool IsBuy = (Action == 1 || Action == 2);
 
-    // 2) Richtung/Geometrie pruefen.
+    // 2) Check direction/geometry.
     if (IsBuy)
     {
         if (!(StopPrice < EntryPrice && TargetPrice > EntryPrice))
         {
             SCString msg;
-            msg.Format("Reward/Risk Bracket Orders: Fuer einen KAUF muss gelten Stop < Entry < Target. Zeichnung pruefen.");
+            msg.Format("Reward/Risk Bracket Orders: For a BUY, Stop < Entry < Target must hold. Check the drawing.");
             sc.AddMessageToLog(msg, 1);
             return;
         }
@@ -288,15 +287,15 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
         if (!(StopPrice > EntryPrice && TargetPrice < EntryPrice))
         {
             SCString msg;
-            msg.Format("Reward/Risk Bracket Orders: Fuer einen VERKAUF muss gelten Target < Entry < Stop. Zeichnung pruefen.");
+            msg.Format("Reward/Risk Bracket Orders: For a SELL, Target < Entry < Stop must hold. Check the drawing.");
             sc.AddMessageToLog(msg, 1);
             return;
         }
     }
 
-    // 3) Positionsgroesse aus maximalem Verlust berechnen.
-    //    Wichtig: Tick Size und Currency Value per Tick des GEHANDELTEN
-    //    Symbols verwenden (Cross-Trading, z.B. Chart ES / Handel MES).
+    // 3) Calculate the position size from the maximum loss.
+    //    Important: use the tick size and currency value per tick of the
+    //    TRADED symbol (cross-trading, e.g. Chart ES / Trade MES).
     SCString TradeSymbol;
     double TickSizeForTrade = 0.0;
     double CurrencyValuePerTickForTrade = 0.0;
@@ -308,12 +307,12 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
     if (TickSizeForTrade > 0.0)
         RiskPerUnitInCurrency = (RiskPerUnitInPrice / TickSizeForTrade) * CurrencyValuePerTickForTrade;
     else
-        RiskPerUnitInCurrency = RiskPerUnitInPrice; // Fallback: 1 Waehrungseinheit je Preiseinheit
+        RiskPerUnitInCurrency = RiskPerUnitInPrice; // Fallback: 1 currency unit per price unit
 
     if (RiskPerUnitInCurrency <= 0.0)
     {
         SCString msg;
-        msg.Format("Reward/Risk Bracket Orders: Risiko je Einheit ist 0. Stop Loss und Entry pruefen.");
+        msg.Format("Reward/Risk Bracket Orders: Risk per unit is 0. Check stop loss and entry.");
         sc.AddMessageToLog(msg, 1);
         return;
     }
@@ -328,12 +327,12 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
     if (Quantity < 1)
     {
         SCString msg;
-        msg.Format("Reward/Risk Bracket Orders: Berechnete Menge ist kleiner als 1 (%.3f). Maximalen Verlust erhoehen oder Stop/Entry-Risiko verringern.", RawQuantity);
+        msg.Format("Reward/Risk Bracket Orders: Calculated quantity is less than 1 (%.3f). Increase the maximum loss or reduce the stop/entry risk.", RawQuantity);
         sc.AddMessageToLog(msg, 1);
         return;
     }
 
-    // Maximalwert fuer die Positionsgroesse (0 = keine Begrenzung).
+    // Maximum value for the position size (0 = no limit).
     bool QuantityCapped = false;
     if (MaxQuantity > 0 && Quantity > MaxQuantity)
     {
@@ -341,7 +340,7 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
         QuantityCapped = true;
     }
 
-    // 4) Order zusammenbauen.
+    // 4) Assemble the order.
     s_SCNewOrder NewOrder;
     NewOrder.OrderQuantity = (unsigned int)Quantity;
     NewOrder.TimeInForce   = (TimeInForceIndex == 0) ? SCT_TIF_DAY : SCT_TIF_GOOD_TILL_CANCELED;
@@ -349,7 +348,7 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
     if (TradeAccount != NULL && TradeAccount[0] != '\0')
         NewOrder.TradeAccount = TradeAccount;
 
-    // Entry-Order-Typ.
+    // Entry order type.
     switch (Action)
     {
         case 1: // Buy Limit
@@ -359,7 +358,7 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
 
         case 2: // Buy Stop Limit
             NewOrder.OrderType = SCT_ORDERTYPE_STOP_LIMIT;
-            NewOrder.Price1 = EntryPrice;                                         // Stop (Trigger)
+            NewOrder.Price1 = EntryPrice;                                         // Stop (trigger)
             NewOrder.Price2 = EntryPrice + StopLimitOffsetTicks * TickSizeForTrade; // Limit
             break;
 
@@ -370,7 +369,7 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
 
         case 4: // Sell Stop Limit
             NewOrder.OrderType = SCT_ORDERTYPE_STOP_LIMIT;
-            NewOrder.Price1 = EntryPrice;                                         // Stop (Trigger)
+            NewOrder.Price1 = EntryPrice;                                         // Stop (trigger)
             NewOrder.Price2 = EntryPrice - StopLimitOffsetTicks * TickSizeForTrade; // Limit
             break;
 
@@ -378,13 +377,13 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
             return;
     }
 
-    // Bracket: angehaengter Stop Loss und Target (als echte Preise).
+    // Bracket: attached stop loss and target (as actual prices).
     NewOrder.Stop1Price               = StopPrice;
     NewOrder.Target1Price             = TargetPrice;
-    NewOrder.AttachedOrderStop1Type   = SCT_ORDERTYPE_STOP;   // Standard, zur Klarheit gesetzt
-    NewOrder.AttachedOrderTarget1Type = SCT_ORDERTYPE_LIMIT;  // Standard, zur Klarheit gesetzt
+    NewOrder.AttachedOrderStop1Type   = SCT_ORDERTYPE_STOP;   // Standard, set for clarity
+    NewOrder.AttachedOrderTarget1Type = SCT_ORDERTYPE_LIMIT;  // Standard, set for clarity
 
-    // 5) Absenden.
+    // 5) Submit.
     int Result = 0;
     if (IsBuy)
         Result = sc.BuyEntry(NewOrder);
@@ -393,16 +392,16 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
 
     if (Result > 0)
     {
-        // Order-IDs merken (fuer die Telegram-Fill-Benachrichtigung).
-        // Beim Absenden einer neuen Bracket werden die gemeldeten IDs
-        // zurueckgesetzt, damit die neue Bracket wieder frisch benachrichtigt.
+        // Remember the order IDs (for the Telegram fill notification).
+        // When a new bracket is submitted, the reported IDs are reset so that
+        // the new bracket is notified freshly again.
         sc.GetPersistentInt(10) = NewOrder.InternalOrderID;
         sc.GetPersistentInt(11) = NewOrder.Stop1InternalOrderID;
         sc.GetPersistentInt(12) = NewOrder.Target1InternalOrderID;
-        sc.GetPersistentInt(13) = 0;              // NotifiedEntry zuruecksetzen
-        sc.GetPersistentInt(14) = 0;              // NotifiedStop zuruecksetzen
-        sc.GetPersistentInt(15) = 0;              // NotifiedTarget zuruecksetzen
-        sc.GetPersistentInt(16) = IsBuy ? 1 : 0;  // Seite merken (Long/Short)
+        sc.GetPersistentInt(13) = 0;              // Reset NotifiedEntry
+        sc.GetPersistentInt(14) = 0;              // Reset NotifiedStop
+        sc.GetPersistentInt(15) = 0;              // Reset NotifiedTarget
+        sc.GetPersistentInt(16) = IsBuy ? 1 : 0;  // Remember side (Long/Short)
 
         const char* ActionName =
             (Action == 1) ? "Buy Limit" :
@@ -410,9 +409,9 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
             (Action == 3) ? "Sell Limit" : "Sell Stop Limit";
 
         SCString msg;
-        msg.Format("Reward/Risk Bracket Orders: %s | Symbol=%s | Menge=%d%s | Entry=%.5f | Stop=%.5f | Target=%.5f | Risiko/Einheit=%.2f | Max. Verlust=%.2f",
+        msg.Format("Reward/Risk Bracket Orders: %s | Symbol=%s | Quantity=%d%s | Entry=%.5f | Stop=%.5f | Target=%.5f | Risk/Unit=%.2f | Max. Loss=%.2f",
                    ActionName, TradeSymbol.GetChars(), Quantity,
-                   QuantityCapped ? " (begrenzt)" : "",
+                   QuantityCapped ? " (capped)" : "",
                    EntryPrice, StopPrice, TargetPrice,
                    RiskPerUnitInCurrency, MaxLoss);
         sc.AddMessageToLog(msg, 1);
@@ -422,14 +421,14 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
         const char* ErrorText = sc.GetTradingErrorTextMessage(Result);
 
         SCString msg;
-        msg.Format("Reward/Risk Bracket Orders: Order ignoriert (Code %d): %s",
-                   Result, (ErrorText != NULL) ? ErrorText : "Unbekannter Fehler");
+        msg.Format("Reward/Risk Bracket Orders: Order ignored (Code %d): %s",
+                   Result, (ErrorText != NULL) ? ErrorText : "Unknown error");
         sc.AddMessageToLog(msg, 1);
     }
 }
 
 // ----------------------------------------------------------------------------
-// Study-Funktion
+// Study function
 // ----------------------------------------------------------------------------
 SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
 {
@@ -452,18 +451,19 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
         sc.GraphName = "Reward/Risk Bracket Orders";
 
         sc.StudyDescription =
-            "Liest das Reward/Risk-Tool von Sierra Chart aus und bestimmt daraus Stop Loss, "
-            "Entry und Target. Solange ein Reward/Risk-Tool auf dem Chart aktiv ist, erscheinen "
-            "im Kontextmenu die Eintraege Buy Limit, Buy Stop Limit, Sell Limit und Sell Stop Limit. "
-            "Beim Anklicken wird die Positionsgroesse (Maximaler Verlust / |Entry - Stop|) berechnet "
-            "und der Trade als Bracket-Order ausgeloest.";
+            "Reads the Reward/Risk tool from Sierra Chart and derives the stop loss, "
+            "entry and target from it. As long as a Reward/Risk tool is active on the "
+            "chart, the entries Buy Limit, Buy Stop Limit, Sell Limit and Sell Stop Limit "
+            "appear in the context menu. On click, the position size "
+            "(Maximum Loss / |Entry - Stop|) is calculated and the trade is sent as a "
+            "bracket order.";
 
         sc.AutoLoop    = 1;
         sc.GraphRegion = 0;
 
-        // Wichtig: Sierra Chart begrenzt die maximale Positionsgroesse beim
-        // Auto Trading standardmaessig auf 1 Kontrakt (sc.MaximumPositionAllowed = 1).
-        // Ein grosser Standardwert verhindert, dass groessere Orders abgelehnt werden.
+        // Important: Sierra Chart limits the maximum position size for auto
+        // trading to 1 contract by default (sc.MaximumPositionAllowed = 1).
+        // A large default value prevents larger orders from being rejected.
         sc.MaximumPositionAllowed = 1000000;
 
         Input_MaxLoss.Name = "Maximum Loss (Currency)";
@@ -512,24 +512,24 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
         return;
     }
 
-    // Trading-Verhalten.
+    // Trading behavior.
     sc.AllowOnlyOneTradePerBar = 0;
     sc.SendOrdersToTradeService = Input_SendToTradeService.GetYesNo();
 
-    // Maximal zulaessige Positionsgroesse. Standard ist 1 Kontrakt. Wir koppeln
-    // sie an die Eingabe "Maximum Position Size" (0 = unbegrenzt -> grosser Wert),
-    // damit auch groessere Positionsgroessen gehandelt werden koennen.
+    // Maximum allowed position size. The default is 1 contract. We tie it to
+    // the "Maximum Position Size" input (0 = unlimited -> large value) so that
+    // larger position sizes can also be traded.
     int MaxQuantitySetting = Input_MaxQuantity.GetInt();
     sc.MaximumPositionAllowed = (MaxQuantitySetting > 0) ? MaxQuantitySetting : 1000000;
 
-    // Persistente Menu-IDs (je Chart/Study-Instanz).
+    // Persistent menu IDs (per chart/study instance).
     int& MenuID_BuyLimit      = sc.GetPersistentInt(1);
     int& MenuID_BuyStopLimit  = sc.GetPersistentInt(2);
     int& MenuID_SellLimit     = sc.GetPersistentInt(3);
     int& MenuID_SellStopLimit = sc.GetPersistentInt(4);
     int& WasRewardRiskPresent = sc.GetPersistentInt(5);
 
-    // Kontextmenu-Eintraege einmalig hinzufuegen (idempotent: gleicher Text -> gleiche ID).
+    // Add the context menu entries once (idempotent: same text -> same ID).
     if (MenuID_BuyLimit <= 0)
         MenuID_BuyLimit = sc.AddACSChartShortcutMenuItem(sc.ChartNumber, "RR Auto Size: Buy Limit Bracket");
     if (MenuID_BuyStopLimit <= 0)
@@ -539,7 +539,7 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
     if (MenuID_SellStopLimit <= 0)
         MenuID_SellStopLimit = sc.AddACSChartShortcutMenuItem(sc.ChartNumber, "RR Auto Size: Sell Stop Limit Bracket");
 
-    // Beim Entfernen der Study die Menu-Eintraege wieder entfernen.
+    // Remove the menu entries again when the study is removed.
     if (sc.LastCallToFunction)
     {
         sc.RemoveACSChartShortcutMenuItem(sc.ChartNumber, MenuID_BuyLimit);
@@ -549,8 +549,8 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
         return;
     }
 
-    // Ein-/Ausblenden nur auf dem letzten Balken (einmal je Chart-Update) und
-    // nur wenn sich der Zustand geaendert hat.
+    // Show/hide only on the last bar (once per chart update) and only when the
+    // state has changed.
     if (sc.Index == sc.ArraySize - 1)
     {
         s_UseTool ProbeTool;
@@ -568,7 +568,7 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
             WasRewardRiskPresent = PresentNow;
         }
 
-        // Telegram-Benachrichtigung bei Fill von Entry/Stop/Target.
+        // Telegram notification on Entry/Stop/Target fill.
         const char* TelegramBotToken = Input_TelegramBotToken.GetString();
         const char* TelegramChatID   = Input_TelegramChatID.GetString();
         if (Input_SendTelegram.GetYesNo()
@@ -582,7 +582,7 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
         }
     }
 
-    // Klick auf einen Kontextmenu-Eintrag verarbeiten.
+    // Handle a click on a context menu entry.
     if (sc.MenuEventID != 0)
     {
         int Action = 0;

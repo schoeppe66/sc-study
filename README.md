@@ -1,189 +1,186 @@
 # Reward/Risk Bracket Orders – Sierra Chart Study (ACSIL)
 
-Eine eigene Sierra-Chart-Study, die aus dem **Reward/Risk-Tool** (Chart Drawing) die
-Handelsparameter liest und per Kontextmenü eine risiko-gewichtete **Bracket-Order**
-(Entry + Stop Loss + Target) auslöst.
+A custom Sierra Chart study that reads the trading parameters from the
+**Reward/Risk tool** (chart drawing) and, via the context menu, places a
+risk-weighted **bracket order** (Entry + Stop Loss + Target).
 
-## Was die Study macht
+## What the study does
 
-1. **Auslesen des Reward/Risk-Tools**
-   Die Study liest die drei Anker des Reward/Risk-Tools:
-   | Anker        | Bedeutung   | s_UseTool-Feld |
-   |--------------|-------------|----------------|
-   | Begin Anchor | Stop Loss   | `BeginValue`   |
-   | End Anchor   | Entry       | `EndValue`     |
-   | Third Anchor | Target      | `ThirdValue`   |
+1. **Reading the Reward/Risk tool**
+   The study reads the three anchors of the Reward/Risk tool:
+   | Anchor        | Meaning   | s_UseTool field |
+   |---------------|-----------|-----------------|
+   | Begin Anchor  | Stop Loss | `BeginValue`    |
+   | End Anchor    | Entry     | `EndValue`      |
+   | Third Anchor  | Target    | `ThirdValue`    |
 
-2. **Kontextmenü-Einträge**
-   Solange auf dem Chart ein (aktiviertes) Reward/Risk-Tool vorhanden ist, erscheinen
-   beim Rechtsklick im Chart-Kontextmenü vier neue Einträge:
+2. **Context menu entries**
+   As long as an (enabled) Reward/Risk tool is present on the chart, four new
+   entries appear in the chart context menu on right-click:
    - **RR Auto Size: Buy Limit Bracket**
    - **RR Auto Size: Buy Stop Limit Bracket**
    - **RR Auto Size: Sell Limit Bracket**
    - **RR Auto Size: Sell Stop Limit Bracket**
 
-3. **Positionsgröße & Order**
-   Beim Anklicken eines Eintrags wird die Positionsgröße berechnet:
+3. **Position size & order**
+   Clicking an entry calculates the position size:
 
    ```
-   Positionsgröße = Maximaler Verlust / |Entry − Stop Loss|
+   Position size = Maximum loss / |Entry - Stop Loss|
    ```
 
-   Der Währungsabstand wird dabei über die **Tick Size** und den
-   **Currency Value per Tick des tatsächlich gehandelten Symbols** berücksichtigt
-   (funktioniert also auch bei Futures und bei Cross-Trading, siehe unten).
+   The currency distance is accounted for via the **tick size** and the
+   **currency value per tick of the actually traded symbol** (so it also works
+   for futures and for cross-trading, see below).
 
-   Ist ein **Maximum Position Size** gesetzt, wird die berechnete Menge
-   darauf begrenzt.
+   If a **Maximum Position Size** is set, the calculated quantity is capped
+   at it.
 
-   Anschließend wird die Entry-Order als **Bracket-Order** (mit angehängtem
-   Stop Loss und Target) abgesendet.
+   The entry order is then sent as a **bracket order** (with an attached
+   stop loss and target).
 
-4. **Cross-Trading (Chart-Symbol ≠ Handelssymbol)**
-   Ist in **Chart → Chart Settings → Trade and Current Quote Symbol** ein
-   anderes Symbol hinterlegt (z. B. Chart = ES, Handel = MES), wird die
-   Positionsgröße mit Tick Size und Currency Value per Tick **dieses
-   Handelssymbols** berechnet. Die Order selbst wird automatisch für das
-   Handelssymbol abgesendet (Sierra Chart nutzt dieses Symbol für alle
-   Trading-Funktionen).
+4. **Cross-trading (chart symbol ≠ trade symbol)**
+   If a different symbol is configured under **Chart → Chart Settings → Trade
+   and Current Quote Symbol** (e.g. Chart = ES, Trade = MES), the position size
+   is calculated using the tick size and currency value per tick of **that
+   trade symbol**. The order itself is automatically sent for the trade symbol
+   (Sierra Chart uses that symbol for all trading functions).
 
-5. **Telegram-Benachrichtigung**
-   Beim Füllen (Fill) des angehängten Stop-Loss bzw. Target (optional auch des
-   Entry) wird automatisch eine Nachricht per Telegram-Bot-API versendet –
-   siehe Abschnitt „Telegram-Benachrichtigung“.
+5. **Telegram notification**
+   When the attached stop loss or target (optionally also the entry) is filled,
+   a message is automatically sent via the Telegram Bot API – see the
+   "Telegram notification" section.
 
-## Eingabefelder (Study Settings)
+## Inputs (Study Settings)
 
-| Eingabe | Typ | Standard | Bedeutung |
+| Input | Type | Default | Meaning |
 |---|---|---|---|
-| Maximum Loss (Currency) | Zahl | 500 | **Maximaler Verlust** je Trade (das geforderte Eingabefeld) |
-| Trade Account | Text | leer | Handelskonto; leer = Konto des Charts |
-| Time In Force | Liste | Good Till Canceled | `Day` oder `Good Till Canceled` |
-| Send Orders To Trade Service | Ja/Nein | Nein | Ja = Live-Order an den Service, Nein = Simulation |
-| Round Quantity Down | Ja/Nein | Ja | Ja = abrunden, Nein = kaufmännisch runden |
-| Stop Limit Offset (Ticks) | Ganzzahl | 0 | Abstand der Limit- von der Trigger-Preis für Stop-Limit-Einträge |
-| Maximum Position Size (0 = unlimited) | Ganzzahl | 0 | **Maximalwert der Positionsgröße**; 0 = keine Begrenzung |
-| Send Telegram Notifications | Ja/Nein | Nein | **Master-Schalter** für die Telegram-Benachrichtigung |
-| Telegram Bot Token | Text | leer | Bot-Token von @BotFather |
-| Telegram Chat ID | Text | leer | Ziel-Chat (persönliche ID, Gruppen-ID oder @channelname) |
-| Notify on Entry Fill | Ja/Nein | Nein | Zusätzlich beim Entry-Fill benachrichtigen |
-| Notify on Stop Fill | Ja/Nein | Ja | Beim Stop-Loss-Fill benachrichtigen |
-| Notify on Target Fill | Ja/Nein | Ja | Beim Target-Fill benachrichtigen |
+| Maximum Loss (Currency) | Number | 500 | **Maximum loss** per trade (the required input) |
+| Trade Account | Text | empty | Trading account; empty = account of the chart |
+| Time In Force | List | Good Till Canceled | `Day` or `Good Till Canceled` |
+| Send Orders To Trade Service | Yes/No | No | Yes = live order to the service, No = simulation |
+| Round Quantity Down | Yes/No | Yes | Yes = round down, No = round half-up |
+| Stop Limit Offset (Ticks) | Integer | 0 | Distance of the limit from the trigger price for stop-limit entries |
+| Maximum Position Size (0 = unlimited) | Integer | 0 | **Maximum position size**; 0 = no limit |
+| Send Telegram Notifications | Yes/No | No | **Master switch** for the Telegram notification |
+| Telegram Bot Token | Text | empty | Bot token from @BotFather |
+| Telegram Chat ID | Text | empty | Target chat (personal ID, group ID or @channelname) |
+| Notify on Entry Fill | Yes/No | No | Additionally notify on entry fill |
+| Notify on Stop Fill | Yes/No | Yes | Notify on stop-loss fill |
+| Notify on Target Fill | Yes/No | Yes | Notify on target fill |
 
-## Voraussetzungen für echte Orders
+## Requirements for real orders
 
-- **Trade → Auto Trading Enabled – Global** und
-  **Trade → Auto Trading Enabled – Chart** müssen aktiviert sein.
-- **Trade → Trade Simulation Mode On** muss **ausgeschaltet** sein (Live-Modus).
-- Das Study-Eingabefeld **Send Orders To Trade Service** muss **Ja** sein.
-- Das Chart muss einen ausgewählten **Trade Account** haben (Trade Window).
+- **Trade → Auto Trading Enabled – Global** and
+  **Trade → Auto Trading Enabled – Chart** must be enabled.
+- **Trade → Trade Simulation Mode On** must be **disabled** (live mode).
+- The study input **Send Orders To Trade Service** must be **Yes**.
+- The chart must have a selected **Trade Account** (Trade Window).
 
-> **Wichtig – Konsistenz:** Das Eingabefeld **Send Orders To Trade Service**
-> muss zum globalen **Trade → Trade Simulation Mode On** passen, sonst wird die
-> Order ignoriert und der **Trade Service Log** meldet:
+> **Important – consistency:** The input **Send Orders To Trade Service** must
+> match the global **Trade → Trade Simulation Mode On** setting, otherwise the
+> order is ignored and the **Trade Service Log** reports:
 >
 > `SendOrdersToTradeService is not consistent with 'Trade >> Trade Simulation Mode On' setting. Order action ignored`
 >
-> | Trade Simulation Mode On | Send Orders To Trade Service | Ergebnis |
+> | Trade Simulation Mode On | Send Orders To Trade Service | Result |
 > |---|---|---|
-> | **EIN** (Simulation) | **Nein** | Order läuft in der Simulation |
-> | **AUS** (Live) | **Ja** | Order geht an den Handels-Service |
+> | **ON** (simulation) | **No** | Order runs in simulation |
+> | **OFF** (live) | **Yes** | Order goes to the trade service |
 >
-> Beispiel: Du schaltest **Trade Simulation Mode On** aus (Live) → stelle das
-> Eingabefeld **Send Orders To Trade Service** auf **Ja**, sonst wird die Order
-> mit obiger Meldung ignoriert.
+> Example: You disable **Trade Simulation Mode On** (live) → set the input
+> **Send Orders To Trade Service** to **Yes**, otherwise the order is ignored
+> with the message above.
 
-## Build & Installation
+## Build & installation
 
-1. Die Datei `RewardRiskBracketOrders.cpp` in den Ordner **`ACS_Source`** der
-   Sierra-Chart-Installation kopieren.
+1. Copy the file `RewardRiskBracketOrders.cpp` into the **`ACS_Source`** folder
+   of the Sierra Chart installation.
 2. In Sierra Chart: **Analysis → Build Custom Studies DLL**.
-3. Im Fenster: **File → Select Files** → `RewardRiskBracketOrders.cpp` auswählen.
-4. **Build → Remote Build** (oder lokal mit Visual C++, falls installiert).
-5. Study hinzufügen: **Analysis → Studies → Add Custom Study →**
+3. In the window: **File → Select Files** → select `RewardRiskBracketOrders.cpp`.
+4. **Build → Remote Build** (or locally with Visual C++, if installed).
+5. Add the study: **Analysis → Studies → Add Custom Study →**
    *Reward/Risk Bracket Orders* → **Add**.
 
-## Bedienung
+## Usage
 
-1. Study auf den Chart legen.
-2. **Tools → Reward Risk** wählen und das Reward/Risk-Tool auf dem Chart zeichnen:
+1. Add the study to the chart.
+2. Select **Tools → Reward Risk** and draw the Reward/Risk tool on the chart:
    - **Begin** = Stop Loss
    - **End** = Entry
    - **Third** = Target
-   - Für einen **Kauf**: Stop unter Entry, Target über Entry.
-   - Für einen **Verkauf**: Stop über Entry, Target unter Entry.
-3. Rechtsklick auf den Chart → gewünschten Eintrag wählen
-   (z. B. **RR Auto Size: Buy Limit Bracket**).
-4. Die Study meldet im **Message Log** die berechnete Menge und Preise.
+   - For a **buy**: stop below entry, target above entry.
+   - For a **sell**: stop above entry, target below entry.
+3. Right-click the chart → select the desired entry
+   (e.g. **RR Auto Size: Buy Limit Bracket**).
+4. The study reports the calculated quantity and prices in the **Message Log**.
 
-## Telegram-Benachrichtigung (Stop-Loss / Target)
+## Telegram notification (stop loss / target)
 
-Beim **Füllen (Fill)** des angehängten Stop-Loss bzw. Target (optional auch des
-Entry) sendet die Study automatisch eine Telegram-Nachricht – z. B.:
+When the attached stop loss or target (optionally also the entry) is
+**filled**, the study automatically sends a Telegram message – for example:
 
 ```
-[RR Bracket] STOP-LOSS ausgeloest
+[RR Bracket] STOP-LOSS triggered
 Symbol: MESZ5
-Seite: Short
-Menge: 2
+Side: Short
+Quantity: 2
 Fill: 6012.25
 ```
 
-### Einrichtung
+### Setup
 
-1. **Bot erstellen:** In Telegram mit **@BotFather** einen neuen Bot anlegen.
-   Der BotFather liefert einen **Token** (z. B. `123456789:AAE...`). Diesen in
-   das Eingabefeld **Telegram Bot Token** eintragen.
-2. **Chat-ID ermitteln:** Dem Bot einmal eine Nachricht schicken (Start-Button
-   drücken), dann im Browser aufrufen:
+1. **Create a bot:** In Telegram, create a new bot with **@BotFather**.
+   BotFather returns a **token** (e.g. `123456789:AAE...`). Enter it in the
+   **Telegram Bot Token** input.
+2. **Determine the chat ID:** Send the bot a message once (press the Start
+   button), then open this URL in a browser:
 
    ```
    https://api.telegram.org/bot<TOKEN>/getUpdates
    ```
 
-   Im Ergebnis unter `message.chat.id` steht die Chat-ID. Alternativ liefert
-   **@userinfobot** die eigene Chat-ID. Für Gruppen/Kanäle den Bot zur Gruppe
-   bzw. als Kanal-Administrator hinzufügen und die Gruppen-/Kanal-ID verwenden
-   (oft negativ, z. B. `-1001234567890`), oder den öffentlichen
-   `@channelname`.
-3. In den Study-Einstellungen **Send Telegram Notifications = Ja** setzen und
-   die gewünschten Einzelmeldungen (Entry/Stop/Target) aktivieren.
-4. Ob der Versand klappt, zeigt der **Message Log**
+   The chat ID is in the result under `message.chat.id`. Alternatively,
+   **@userinfobot** returns your own chat ID. For groups/channels, add the bot
+   to the group or as a channel administrator and use the group/channel ID
+   (often negative, e.g. `-1001234567890`), or the public `@channelname`.
+3. In the study settings, set **Send Telegram Notifications = Yes** and enable
+   the individual notifications you want (Entry/Stop/Target).
+4. Whether sending works is shown in the **Message Log**
    (`Telegram sendMessage Result=…`).
 
-### Besonderheiten
+### Notes
 
-- Der Bot-Token ist ein **Geheimnis**: nie in den Quelltext committen, nur in
-  die Study-Einstellungen (Chartbook) eintragen.
-- Überwacht wird jeweils die **zuletzt platzierte** Bracket-Order (Entry + Stop
-  + Target). Wird eine neue Bracket abgeschickt, werden die alten IDs ersetzt.
-- Der Versand erfolgt über die native ACSIL-Funktion
-  `sc.MakeHTTPPOSTRequest()` direkt an die Telegram-Bot-API; ein separater
-  Dienst ist nicht nötig.
-- Funktioniert in **Simulation und Live** (sofern Auto Trading aktiv ist).
-- Die Nachrichten-Texte sind bewusst ohne Umlaute gehalten (ASCII), damit die
-  Quelltext-Kodierung beim Remote-Build unkritisch bleibt.
+- The bot token is a **secret**: never commit it to source control, only enter
+  it in the study settings (chartbook).
+- The **most recently placed** bracket order (Entry + Stop + Target) is
+  monitored. When a new bracket is submitted, the old IDs are replaced.
+- Sending uses the native ACSIL function `sc.MakeHTTPPOSTRequest()` directly to
+  the Telegram Bot API; no separate service is needed.
+- Works in **simulation and live** (as long as auto trading is enabled).
+- The message texts are deliberately kept ASCII so that the source encoding
+  stays safe during remote builds.
 
-## Hinweise
+## Notes
 
-- **Warum waren mehr als 1 Kontrakt nicht möglich?** Sierra Chart begrenzt beim
-  Auto Trading die maximale Positionsgröße standardmäßig auf **1** Kontrakt
-  (`sc.MaximumPositionAllowed = 1`). Die Study setzt diesen Wert jetzt auf die
-  Eingabe **Maximum Position Size** bzw. auf einen großen Wert, wenn `0`
-  (unbegrenzt) eingestellt ist – dadurch sind auch größere Mengen möglich.
-- Die Study verwendet bevorzugt das **aktuell ausgewählte** Reward/Risk-Tool;
-  ist keines ausgewählt, wird das zuletzt gezeichnete/geänderte verwendet.
-- Wird die Mengenberechnung < 1, erscheint eine Meldung im Log und es wird
-  keine Order gesendet (z. B. wenn der maximale Verlust zu klein oder der
-  Stop-Abstand zu groß ist).
-- Für die Richtung wird geprüft, ob die Zeichnung konsistent ist
-  (Kauf: Stop < Entry < Target, Verkauf: Target < Entry < Stop). Bei
-  Inkonsistenz wird keine Order gesendet.
+- **Why was more than 1 contract not possible?** For auto trading, Sierra Chart
+  limits the maximum position size to **1** contract by default
+  (`sc.MaximumPositionAllowed = 1`). The study now sets this value to the
+  **Maximum Position Size** input, or to a large value when `0` (unlimited) is
+  set – this makes larger quantities possible.
+- The study prefers the **currently selected** Reward/Risk tool; if none is
+  selected, the most recently drawn/modified one is used.
+- If the calculated quantity is < 1, a message appears in the log and no order
+  is sent (e.g. if the maximum loss is too small or the stop distance is too
+  large).
+- For the direction, it is checked whether the drawing is consistent
+  (buy: Stop < Entry < Target, sell: Target < Entry < Stop). On inconsistency,
+  no order is sent.
 
-## Kompatibilität
+## Compatibility
 
-Die Study nutzt die ACSIL-Funktion `sc.GetSelectedUserDrawnDrawingFromChart()`
-(eine neuere Funktion) für das aktuell ausgewählte Drawing. Sollte der Build in
-einer älteren Sierra-Chart-Version daran scheitern, einfach den entsprechenden
-Block in `GetRewardRiskTool()` auskommentieren – der Fallback über
-`sc.GetUserDrawnChartDrawing()` genügt.
+The study uses the ACSIL function `sc.GetSelectedUserDrawnDrawingFromChart()`
+(a newer function) for the currently selected drawing. If the build fails in an
+older Sierra Chart version because of it, simply comment out the corresponding
+block in `GetRewardRiskTool()` – the fallback via `sc.GetUserDrawnChartDrawing()`
+is sufficient.
