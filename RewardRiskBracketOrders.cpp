@@ -177,6 +177,9 @@ static void SendTelegramMessage(SCStudyInterfaceRef sc,
 //   11 = StopInternalOrderID      14 = already reported Stop ID
 //   12 = TargetInternalOrderID    15 = already reported Target ID
 //   16 = Side (1 = Long, 0 = Short)
+//
+// Note: s_SCTradeOrder::FilledQuantity is a double (see scstructures.h).
+// It is cast to int below when passed to the "%d" format specifier.
 // ----------------------------------------------------------------------------
 static SCString GetOrderSymbolForMessage(SCStudyInterfaceRef sc, const s_SCTradeOrder& Order)
 {
@@ -213,7 +216,7 @@ static void CheckForOrderFills(SCStudyInterfaceRef sc,
         SCString Text;
         Text.Format("[RR Bracket] ENTRY filled\nSymbol: %s\nSide: %s\nQuantity: %d\nFill: %.5f",
                     GetOrderSymbolForMessage(sc, Order).GetChars(), Side,
-                    Order.FilledQuantity, Order.AvgFillPrice);
+                    (int)Order.FilledQuantity, Order.AvgFillPrice);
         SendTelegramMessage(sc, BotToken, ChatID, Text);
     }
 
@@ -227,7 +230,7 @@ static void CheckForOrderFills(SCStudyInterfaceRef sc,
         SCString Text;
         Text.Format("[RR Bracket] STOP-LOSS triggered\nSymbol: %s\nSide: %s\nQuantity: %d\nFill: %.5f",
                     GetOrderSymbolForMessage(sc, Order).GetChars(), Side,
-                    Order.FilledQuantity, Order.AvgFillPrice);
+                    (int)Order.FilledQuantity, Order.AvgFillPrice);
         SendTelegramMessage(sc, BotToken, ChatID, Text);
     }
 
@@ -241,7 +244,7 @@ static void CheckForOrderFills(SCStudyInterfaceRef sc,
         SCString Text;
         Text.Format("[RR Bracket] TARGET reached\nSymbol: %s\nSide: %s\nQuantity: %d\nFill: %.5f",
                     GetOrderSymbolForMessage(sc, Order).GetChars(), Side,
-                    Order.FilledQuantity, Order.AvgFillPrice);
+                    (int)Order.FilledQuantity, Order.AvgFillPrice);
         SendTelegramMessage(sc, BotToken, ChatID, Text);
     }
 }
@@ -342,7 +345,7 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
 
     // 4) Assemble the order.
     s_SCNewOrder NewOrder;
-    NewOrder.OrderQuantity = (unsigned int)Quantity;
+    NewOrder.OrderQuantity = Quantity;   // s_SCNewOrder::OrderQuantity is a double
     NewOrder.TimeInForce   = (TimeInForceIndex == 0) ? SCT_TIF_DAY : SCT_TIF_GOOD_TILL_CANCELED;
 
     if (TradeAccount != NULL && TradeAccount[0] != '\0')
