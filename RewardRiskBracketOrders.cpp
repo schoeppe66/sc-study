@@ -2,7 +2,7 @@
 // Reward/Risk Bracket Orders
 // ============================================================================
 //
-// Sierra Chart ACSIL Study.
+// Sierra Chart ACSIL study.
 //
 // Purpose:
 //   Reads the Reward/Risk tool (chart drawing) from Sierra Chart and
@@ -24,11 +24,64 @@
 //
 //   Additionally:
 //     - The "Maximum Position Size" input caps the position size.
-//     - Telegram notification on fill of Entry/Stop/Target.
+//     - Order fills are reported (Message Log, alert sound/Alerts Manager,
+//       Telegram, e-mail). For exits the realized profit/loss, the
+//       commissions and the net result are part of the message.
+//     - On an exit fill the chart image can be saved to a file
+//       (sc.SaveChartImageToFileExtended()). The capture is deferred by a few
+//       seconds so the exit is already drawn. The full path and file name of
+//       the image is passed to the function (an empty string makes Sierra
+//       Chart generate the name and write the image delayed, which produced
+//       black images). A black image is retried once and reported in the
+//       Message Log.
 //     - Cross-trading is supported: if a "Trade and Current Quote Symbol"
 //       is set under Chart >> Chart Settings (e.g. Chart = ES, Trade = MES),
 //       the tick size and currency value per tick of the traded symbol are
 //       used and the order automatically goes to that symbol.
+//
+// Order fill handling:
+//   ACSIL does not provide an event callback for executed trades. The study
+//   therefore polls sc.GetOrderFillArraySize() on every update and compares
+//   the result with the number of fills it has already processed (persistent
+//   int). Every new entry is read with sc.GetOrderFillEntry() into an
+//   s_SCOrderFillData structure, which already provides symbol, side,
+//   quantity, fill price and the internal order ID. That is why the study does
+//   not need to remember any order IDs.
+//
+//   To tell an entry from an exit, the trade position before and after each
+//   fill is reconstructed from sc.GetTradePosition() and the signed fill
+//   quantities (the fills of one update are walked backwards from the current
+//   position). s_SCOrderFillData::TradePositionQuantity is not used for this:
+//   it contains the position change of the fill (its signed quantity), not the
+//   account position.
+//
+//   sc.MaintainTradeStatisticsAndTradesData = 1 (see sc.SetDefaults) is
+//   required so that Sierra Chart maintains the order fill list and the
+//   Trades list (used for the profit/loss of an exit) for the study.
+//
+//   Profit/loss and commissions on exits:
+//     The closed trade is searched in the chart's Trades list
+//     (sc.GetTradeListSize() / sc.GetTradeListEntry()) by exit order ID and,
+//     as a fallback, by close date-time. The gross profit/loss is calculated
+//     from the entry/exit prices of that trade with the tick size and the
+//     currency value per tick of the filled symbol. The commission is taken
+//     from the Trades list when Sierra Chart provides it, otherwise the round
+//     turn commission of the symbol (sc.RoundTurnCommission) is used as an
+//     estimate and marked "(est.)" in the message.
+//
+//     Note: The chart setting "Use Symbol Commission Setting in Trade List
+//     and Statistics Calculations" (Chart >> Chart Settings >> Trading)
+//     controls whether the Trades list knows the commission at all. Without
+//     it, only the estimate from sc.RoundTurnCommission is available.
+//
+//   Notes:
+//     - sc.IsFullRecalculation prevents alarms for the historical fills of
+//       the session when the chart is opened or study settings are changed.
+//     - Partial fills are reported as well. The "Notify on ..." inputs select
+//       which fills trigger a notification.
+//     - Alert 1 (or the alert number configured in the inputs) must be
+//       assigned to an audio file under Global Settings >> General Settings
+//       >> Alerts, otherwise no sound is audible.
 //
 // Important:
 //   - For order execution, the following must be enabled:
@@ -42,10 +95,260 @@
 //         DLL >> File >> Select Files >> Build >> Remote Build.
 // ============================================================================
 
+// fopen() is used to verify the size of the saved chart image. The MSVC
+// deprecation warning for the C runtime function is not relevant here.
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "sierrachart.h"
+#include <io.h>
 #include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
+#include <vector>
 
 SCDLLName("RewardRisk Bracket Orders")
+
+// ----------------------------------------------------------------------------
+// Persistent storage keys (per chart and per study instance).
+//
+// Ints:
+//   1..4 = context menu item IDs
+//   5    = Reward/Risk tool was present on the chart (menu visibility state)
+//   6    = fill monitor initialized
+//   7    = number of order fills already processed
+//
+// Ints:
+//   9 = state of the chart window at the capture time (1 = active, 2 = window exists)
+//
+// Doubles:
+//   1 = date-time of the newest processed order fill
+//   2 = date-time of the pending chart image capture (0 = none)
+//   3 = date-time of the pending chart image verification (0 = none)
+//   4 = system time (Unix seconds) of the chart image request
+//
+// SCStrings:
+//   1 = path of the chart image that is waiting for the verification
+// ----------------------------------------------------------------------------
+enum PersistentIntKey
+{
+    PERSISTENT_MENU_BUY_LIMIT       = 1,
+    PERSISTENT_MENU_BUY_STOP_LIMIT  = 2,
+    PERSISTENT_MENU_SELL_LIMIT      = 3,
+    PERSISTENT_MENU_SELL_STOP_LIMIT = 4,
+    PERSISTENT_REWARD_RISK_PRESENT  = 5,
+    PERSISTENT_FILL_MONITOR_READY   = 6,
+    PERSISTENT_LAST_FILL_COUNT      = 7,
+    PERSISTENT_IMAGE_WINDOW_STATE   = 9
+};
+
+const int PERSISTENT_LAST_FILL_DATETIME       = 1;   // sc.GetPersistentDouble()
+const int PERSISTENT_IMAGE_CAPTURE_DATETIME   = 2;   // sc.GetPersistentDouble()
+const int PERSISTENT_IMAGE_VERIFY_DATETIME    = 3;   // sc.GetPersistentDouble()
+const int PERSISTENT_IMAGE_REQUEST_EPOCH      = 4;   // sc.GetPersistentDouble()
+const int PERSISTENT_IMAGE_PATH               = 1;   // sc.GetPersistentSCString()
+
+// Action of a context menu entry.
+enum BracketAction
+{
+    BRACKET_ACTION_NONE            = 0,
+    BRACKET_ACTION_BUY_LIMIT       = 1,
+    BRACKET_ACTION_BUY_STOP_LIMIT  = 2,
+    BRACKET_ACTION_SELL_LIMIT      = 3,
+    BRACKET_ACTION_SELL_STOP_LIMIT = 4
+};
+
+// ----------------------------------------------------------------------------
+// Study inputs that control the bracket order itself.
+// ----------------------------------------------------------------------------
+struct s_BracketOrderSettings
+{
+    float       MaxLoss;
+    const char* TradeAccount;
+    int         TimeInForceIndex;
+    int         RoundDown;
+    int         StopLimitOffsetTicks;
+    int         MaxQuantity;
+
+    s_BracketOrderSettings()
+        : MaxLoss(0.0f)
+        , TradeAccount(NULL)
+        , TimeInForceIndex(0)
+        , RoundDown(1)
+        , StopLimitOffsetTicks(0)
+        , MaxQuantity(0)
+    {
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Study inputs that control the order fill notifications.
+// ----------------------------------------------------------------------------
+struct s_FillNotificationSettings
+{
+    int         NotifyEntry;
+    int         NotifyExit;
+    int         NotifyPartial;
+    int         AlertNumber;        // 0 = no alert sound
+    int         SendTelegram;
+    int         SendEmail;
+    int         SaveChartImage;     // 1 = save a chart image on exit fills
+    int         IncludeOverlays;    // 1 = include windows above the chart
+    const char* ChartImageFolder;   // empty = derive from the data folder
+    const char* TelegramBotToken;
+    const char* TelegramChatID;
+    const char* EmailAddress;
+
+    s_FillNotificationSettings()
+        : NotifyEntry(1)
+        , NotifyExit(1)
+        , NotifyPartial(0)
+        , AlertNumber(1)
+        , SendTelegram(0)
+        , SendEmail(0)
+        , SaveChartImage(0)
+        , IncludeOverlays(0)
+        , ChartImageFolder(NULL)
+        , TelegramBotToken(NULL)
+        , TelegramChatID(NULL)
+        , EmailAddress(NULL)
+    {
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Adds a message to the Sierra Chart Message Log.
+// ShowLog = 1 opens the Message Log window, 0 only writes the entry.
+// AddMessageToLog() expects a non-const SCString reference, therefore the
+// message is copied into a local instance.
+// ----------------------------------------------------------------------------
+static void AddLogMessage(SCStudyInterfaceRef sc, const SCString& Message, int ShowLog)
+{
+    SCString Text;
+    Text = Message;
+    sc.AddMessageToLog(Text, ShowLog);
+}
+
+// ----------------------------------------------------------------------------
+// Escapes text for embedding in a JSON string
+// (backslash, double quote, newline, carriage return, tab).
+// ----------------------------------------------------------------------------
+static SCString JsonEscape(const SCString& Text)
+{
+    SCString Out;
+    const char* P = Text.GetChars();
+
+    if (P != NULL)
+    {
+        while (*P != '\0')
+        {
+            switch (*P)
+            {
+                case '\\': Out += "\\\\"; break;
+                case '"':  Out += "\\\""; break;
+                case '\n': Out += "\\n";  break;
+                case '\r': Out += "\\r";  break;
+                case '\t': Out += "\\t";  break;
+                default:
+                {
+                    char Character[2];
+                    Character[0] = *P;
+                    Character[1] = '\0';
+                    Out += Character;
+                    break;
+                }
+            }
+
+            ++P;
+        }
+    }
+
+    return Out;
+}
+
+// ----------------------------------------------------------------------------
+// Returns the side of a fill as text.
+// ----------------------------------------------------------------------------
+static const char* BuySellText(BuySellEnum BuySell)
+{
+    switch (BuySell)
+    {
+        case BSE_BUY:  return "BUY";
+        case BSE_SELL: return "SELL";
+        default:       return "N/A";
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Formats a quantity without trailing zeros. The ACSIL quantity types are
+// "int" on 32-bit builds and "double" on 64-bit builds (see
+// t_OrderQuantity32_64), so the value is always handled as a double.
+// ----------------------------------------------------------------------------
+static SCString QuantityToText(double Quantity)
+{
+    SCString Text;
+
+    if (Quantity == floor(Quantity))
+        Text.Format("%d", (int)Quantity);
+    else
+        Text.Format("%.4f", Quantity);
+
+    return Text;
+}
+
+// ----------------------------------------------------------------------------
+// Sends a message via the Telegram Bot API (sendMessage).
+//   BotToken: token from @BotFather (e.g. "123456:ABC...")
+//   ChatID:   target chat (numeric ID or @channelname)
+// ----------------------------------------------------------------------------
+static void SendTelegramMessage(SCStudyInterfaceRef sc,
+                                const char* BotToken,
+                                const char* ChatID,
+                                const SCString& Text)
+{
+    // The Telegram API rejects messages longer than 4096 characters.
+    SCString MessageText;
+    MessageText = Text;
+    if (MessageText.GetLength() > 3500)
+        MessageText = MessageText.Left(3500) + "\n...";
+
+    SCString URL;
+    URL.Format("https://api.telegram.org/bot%s/sendMessage", BotToken);
+
+    SCString Body;
+    Body.Format("{\"chat_id\":\"%s\",\"text\":\"%s\"}",
+                ChatID, JsonEscape(MessageText).GetChars());
+
+    n_ACSIL::s_HTTPHeader Header;
+    Header.Name  = "Content-Type";
+    Header.Value = "application/json";
+
+    int Result = sc.MakeHTTPPOSTRequest(URL, Body, &Header, 1);
+
+    SCString LogText;
+    LogText.Format("Reward/Risk Bracket Orders: Telegram sendMessage Result=%d", Result);
+    AddLogMessage(sc, LogText, 0);
+}
+
+// ----------------------------------------------------------------------------
+// Sends an e-mail with sc.SendEmailMessage(). Requires the e-mail settings in
+// Sierra Chart (Global Settings >> General Settings >> E-mail).
+// ----------------------------------------------------------------------------
+static void SendEmailNotification(SCStudyInterfaceRef sc,
+                                  const char* EmailAddress,
+                                  const SCString& Text)
+{
+    SCString Recipient;
+    Recipient = EmailAddress;
+
+    SCString Subject;
+    Subject = "[RR Bracket] Order fill";
+
+    SCString Body;
+    Body = Text;
+
+    sc.SendEmailMessage(Recipient, Subject, Body);
+}
 
 // ----------------------------------------------------------------------------
 // Returns the Reward/Risk tool of the chart.
@@ -106,165 +409,1099 @@ static void GetTradeSymbolSettings(SCStudyInterfaceRef sc, SCString& TradeSymbol
 }
 
 // ----------------------------------------------------------------------------
-// Escapes text for embedding in a JSON string
-// (backslash, double quote, newline, carriage return, tab).
+// Classification of an order fill.
+//
+// The position before/after every fill is reconstructed from the current trade
+// position (sc.GetTradePosition()) and the signed fill quantities:
+//
+//   PositionAfter(newest fill) = current trade position
+//   PositionBefore(fill)       = PositionAfter(fill) - signed quantity
+//   PositionAfter(previous)    = PositionBefore(fill)
+//
+// This is enough to tell an entry (position opened or increased) from an exit
+// (position reduced or closed) without storing any order IDs.
+//
+// Note: s_SCOrderFillData::TradePositionQuantity is NOT used for this. It holds
+// the position change of the fill (its signed quantity) and not the account
+// position: a BUY of 3 closing a short position reports +3, a SELL of 3
+// opening the same short position reports -3, so a reconstruction from that
+// field would always report a flat position before the fill.
 // ----------------------------------------------------------------------------
-static SCString JsonEscape(const SCString& Text)
+struct s_FillDescription
 {
-    SCString Out;
-    const char* P = Text.GetChars();
+    double      PositionBefore;
+    double      PositionAfter;
+    bool        PositionKnown;
+    bool        IsEntry;
+    bool        IsExit;
+    bool        IsPartial;
+    const char* Kind;
 
-    if (P != NULL)
+    s_FillDescription()
+        : PositionBefore(0.0)
+        , PositionAfter(0.0)
+        , PositionKnown(false)
+        , IsEntry(false)
+        , IsExit(false)
+        , IsPartial(false)
+        , Kind("FILL")
     {
-        while (*P != '\0')
+    }
+};
+
+static s_FillDescription DescribeFill(double PositionBefore, double PositionAfter)
+{
+    s_FillDescription Description;
+
+    Description.PositionBefore = PositionBefore;
+    Description.PositionAfter  = PositionAfter;
+    Description.PositionKnown  = true;
+
+    if (PositionBefore == 0.0)
+    {
+        Description.Kind    = "ENTRY";
+        Description.IsEntry = true;
+    }
+    else if (PositionAfter == 0.0)
+    {
+        Description.Kind   = "EXIT";
+        Description.IsExit = true;
+    }
+    else if ((PositionBefore > 0.0) != (PositionAfter > 0.0))
+    {
+        Description.Kind    = "REVERSE";
+        Description.IsEntry = true;
+        Description.IsExit  = true;
+    }
+    else if (fabs(PositionAfter) < fabs(PositionBefore))
+    {
+        Description.Kind      = "PARTIAL EXIT";
+        Description.IsPartial = true;
+    }
+    else
+    {
+        Description.Kind    = "ADD";
+        Description.IsEntry = true;
+    }
+
+    return Description;
+}
+
+// ----------------------------------------------------------------------------
+// Signed fill quantity (+ for a buy, - for a sell).
+// Returns false if the side of the fill is unknown.
+// ----------------------------------------------------------------------------
+static bool GetSignedFillQuantity(const s_SCOrderFillData& Fill, double& SignedQuantityOut)
+{
+    if (Fill.BuySell == BSE_BUY)
+    {
+        SignedQuantityOut = (double)Fill.Quantity;
+        return true;
+    }
+
+    if (Fill.BuySell == BSE_SELL)
+    {
+        SignedQuantityOut = -(double)Fill.Quantity;
+        return true;
+    }
+
+    SignedQuantityOut = 0.0;
+    return false;
+}
+
+// ----------------------------------------------------------------------------
+// Decides whether a fill should trigger a notification (alert, Telegram,
+// e-mail). Fills that cannot be classified are always reported so that no
+// execution is silently lost.
+// ----------------------------------------------------------------------------
+static bool ShouldNotify(const s_FillDescription& Description,
+                         const s_FillNotificationSettings& Settings)
+{
+    if (!Description.PositionKnown)
+        return true;
+
+    if (Description.IsEntry && Settings.NotifyEntry)
+        return true;
+    if (Description.IsExit && Settings.NotifyExit)
+        return true;
+    if (Description.IsPartial && Settings.NotifyPartial)
+        return true;
+
+    return false;
+}
+
+// ----------------------------------------------------------------------------
+// Realized profit/loss and commissions of an exit fill.
+//
+// Sources, in this order:
+//   1. The chart's Trades list (sc.GetTradeListSize() /
+//      sc.GetTradeListEntry()). The closed trade is searched by the exit
+//      order ID and, as a fallback, by the close date-time. The gross
+//      profit/loss is calculated from the entry/exit prices of that trade
+//      with the tick size and the currency value per tick of the filled
+//      symbol, so it does not depend on the chart setting "Use Symbol
+//      Commission Setting in Trade List and Statistics Calculations".
+//   2. s_SCPositionData::LastTradeProfitLoss when the trade could not be
+//      found in the Trades list (for example during a replay or when the
+//      Trades list of the chart does not contain the trade account).
+//
+// The commission is taken from the Trades list when Sierra Chart provides it.
+// Otherwise the round turn commission of the symbol (sc.RoundTurnCommission,
+// configured under Global Settings >> Symbol Settings) is used as an estimate
+// and marked "(est.)" in the message.
+//
+// Only exits are evaluated: EXIT, the closing part of a REVERSE and
+// PARTIAL EXIT.
+// ----------------------------------------------------------------------------
+struct s_ExitPnL
+{
+    bool    Available;             // gross profit/loss is known
+    bool    CommissionAvailable;   // a commission value is known
+    bool    CommissionIsEstimate;  // commission derived from sc.RoundTurnCommission
+    double  ClosedQuantity;
+    double  GrossProfitLoss;
+    double  Commission;
+
+    s_ExitPnL()
+        : Available(false)
+        , CommissionAvailable(false)
+        , CommissionIsEstimate(false)
+        , ClosedQuantity(0.0)
+        , GrossProfitLoss(0.0)
+        , Commission(0.0)
+    {
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Converts a price move into the currency value for the given quantity.
+// ----------------------------------------------------------------------------
+static double CurrencyValueForPriceMove(double PriceMove, double TickSize,
+                                        double CurrencyValuePerTick)
+{
+    if (TickSize > 0.0)
+        return (PriceMove / TickSize) * CurrencyValuePerTick;
+
+    return PriceMove;   // Fallback: 1 currency unit per price unit
+}
+
+// ----------------------------------------------------------------------------
+// Returns the trade from the chart's Trades list which was closed by the given
+// fill. The exit order ID is the most reliable link; if it does not match, the
+// trade with the same close date-time is used.
+// ----------------------------------------------------------------------------
+static bool GetClosedTradeForFill(SCStudyInterfaceRef sc,
+                                  const s_SCOrderFillData& Fill,
+                                  s_ACSTrade& TradeOut)
+{
+    const int TradeCount = sc.GetTradeListSize();
+    if (TradeCount <= 0)
+        return false;
+
+    // Only the newest entries have to be searched: the trade of the exit fill
+    // is always among them.
+    const int SearchLimit = 200;
+    const int FirstIndex = (TradeCount > SearchLimit) ? (TradeCount - SearchLimit) : 0;
+
+    // 1) Same exit order -> unambiguous.
+    const uint64_t ExitOrderID = (uint64_t)Fill.InternalOrderID;
+    if (ExitOrderID != 0)
+    {
+        for (int TradeIndex = TradeCount - 1; TradeIndex >= FirstIndex; --TradeIndex)
         {
-            char Tmp[2];
-            Tmp[0] = *P;
-            Tmp[1] = '\0';
+            s_ACSTrade Trade;
+            if (sc.GetTradeListEntry((unsigned int)TradeIndex, Trade) == 0)
+                continue;
 
-            switch (*P)
+            if (Trade.ExitInternalOrderID == ExitOrderID)
             {
-                case '\\': Out += "\\\\"; break;
-                case '"':  Out += "\\\""; break;
-                case '\n': Out += "\\n";  break;
-                case '\r': Out += "\\r";  break;
-                case '\t': Out += "\\t";  break;
-                default:   Out += Tmp;    break;
+                TradeOut = Trade;
+                return true;
             }
-
-            ++P;
         }
     }
 
-    return Out;
-}
+    // 2) Same close date-time (with a few seconds of tolerance).
+    const double FillDateTime = Fill.FillDateTime.GetAsDouble();
+    const double Tolerance = 5.0 / 86400.0;   // SCDateTime is in days
 
-// ----------------------------------------------------------------------------
-// Sends a message via the Telegram Bot API (sendMessage).
-//   BotToken: token from @BotFather (e.g. "123456:ABC...")
-//   ChatID:   target chat (numeric ID or @channelname)
-// ----------------------------------------------------------------------------
-static void SendTelegramMessage(SCStudyInterfaceRef sc,
-                                const char* BotToken,
-                                const char* ChatID,
-                                const SCString& Text)
-{
-    SCString URL;
-    URL.Format("https://api.telegram.org/bot%s/sendMessage", BotToken);
-
-    SCString Body;
-    Body.Format("{\"chat_id\":\"%s\",\"text\":\"%s\"}",
-                ChatID, JsonEscape(Text).GetChars());
-
-    n_ACSIL::s_HTTPHeader Header;
-    Header.Name  = "Content-Type";
-    Header.Value = "application/json";
-
-    int Result = sc.MakeHTTPPOSTRequest(URL, Body, &Header, 1);
-
-    SCString Msg;
-    Msg.Format("Reward/Risk Bracket Orders: Telegram sendMessage Result=%d", Result);
-    sc.AddMessageToLog(Msg, 1);
-}
-
-// ----------------------------------------------------------------------------
-// Checks whether the remembered Entry/Stop/Target orders have been filled and,
-// if so, sends a Telegram message. Called only on the last bar so that it is
-// not checked multiple times during a full recalculation.
-//
-// Persistent ints:
-//   10 = EntryInternalOrderID     13 = already reported Entry ID
-//   11 = StopInternalOrderID      14 = already reported Stop ID
-//   12 = TargetInternalOrderID    15 = already reported Target ID
-//   16 = Side (1 = Long, 0 = Short)
-//
-// Note: s_SCTradeOrder::FilledQuantity is a double (see scstructures.h).
-// It is cast to int below when passed to the "%d" format specifier.
-// ----------------------------------------------------------------------------
-static SCString GetOrderSymbolForMessage(SCStudyInterfaceRef sc, const s_SCTradeOrder& Order)
-{
-    SCString Sym = Order.Symbol;
-    if (Sym.GetLength() == 0)
-        Sym = sc.GetRealTimeSymbol();
-    return Sym;
-}
-
-static void CheckForOrderFills(SCStudyInterfaceRef sc,
-                               const char* BotToken,
-                               const char* ChatID,
-                               int NotifyEntry, int NotifyStop, int NotifyTarget)
-{
-    int& EntryOrderID   = sc.GetPersistentInt(10);
-    int& StopOrderID    = sc.GetPersistentInt(11);
-    int& TargetOrderID  = sc.GetPersistentInt(12);
-    int& NotifiedEntry  = sc.GetPersistentInt(13);
-    int& NotifiedStop   = sc.GetPersistentInt(14);
-    int& NotifiedTarget = sc.GetPersistentInt(15);
-    int& SideIsLong     = sc.GetPersistentInt(16);
-
-    const char* Side = SideIsLong ? "Long" : "Short";
-
-    s_SCTradeOrder Order;
-
-    if (NotifyEntry && EntryOrderID > 0
-        && sc.GetOrderByOrderID(EntryOrderID, Order) != SCTRADING_ORDER_ERROR
-        && Order.OrderStatusCode == SCT_OSC_FILLED
-        && NotifiedEntry != EntryOrderID)
+    for (int TradeIndex = TradeCount - 1; TradeIndex >= FirstIndex; --TradeIndex)
     {
-        NotifiedEntry = EntryOrderID;
+        s_ACSTrade Trade;
+        if (sc.GetTradeListEntry((unsigned int)TradeIndex, Trade) == 0)
+            continue;
 
-        SCString Text;
-        Text.Format("[RR Bracket] ENTRY filled\nSymbol: %s\nSide: %s\nQuantity: %d\nFill: %.5f",
-                    GetOrderSymbolForMessage(sc, Order).GetChars(), Side,
-                    (int)Order.FilledQuantity, Order.AvgFillPrice);
-        SendTelegramMessage(sc, BotToken, ChatID, Text);
+        const double CloseDateTime = Trade.CloseDateTime.GetAsDouble();
+        if (CloseDateTime > 0.0 && fabs(CloseDateTime - FillDateTime) <= Tolerance)
+        {
+            TradeOut = Trade;
+            return true;
+        }
     }
 
-    if (NotifyStop && StopOrderID > 0
-        && sc.GetOrderByOrderID(StopOrderID, Order) != SCTRADING_ORDER_ERROR
-        && Order.OrderStatusCode == SCT_OSC_FILLED
-        && NotifiedStop != StopOrderID)
-    {
-        NotifiedStop = StopOrderID;
+    return false;
+}
 
-        SCString Text;
-        Text.Format("[RR Bracket] STOP-LOSS triggered\nSymbol: %s\nSide: %s\nQuantity: %d\nFill: %.5f",
-                    GetOrderSymbolForMessage(sc, Order).GetChars(), Side,
-                    (int)Order.FilledQuantity, Order.AvgFillPrice);
-        SendTelegramMessage(sc, BotToken, ChatID, Text);
+// ----------------------------------------------------------------------------
+// Determines profit/loss and commissions for an exit fill.
+// PositionData may be NULL when the position could not be determined.
+// ----------------------------------------------------------------------------
+static s_ExitPnL GetExitPnL(SCStudyInterfaceRef sc,
+                            const s_SCOrderFillData& Fill,
+                            const s_FillDescription& Description,
+                            const s_SCPositionData* PositionData)
+{
+    s_ExitPnL PnL;
+
+    if (!Description.PositionKnown
+        || (!Description.IsExit && !Description.IsPartial))
+    {
+        return PnL;
     }
 
-    if (NotifyTarget && TargetOrderID > 0
-        && sc.GetOrderByOrderID(TargetOrderID, Order) != SCTRADING_ORDER_ERROR
-        && Order.OrderStatusCode == SCT_OSC_FILLED
-        && NotifiedTarget != TargetOrderID)
+    // Closed quantity of this fill.
+    if (Description.IsExit && !Description.IsPartial)
     {
-        NotifiedTarget = TargetOrderID;
+        // EXIT or REVERSE: the whole position before the fill is closed.
+        PnL.ClosedQuantity = fabs(Description.PositionBefore);
+    }
+    else
+    {
+        // PARTIAL EXIT.
+        PnL.ClosedQuantity = fabs(Description.PositionBefore) - fabs(Description.PositionAfter);
+    }
 
-        SCString Text;
-        Text.Format("[RR Bracket] TARGET reached\nSymbol: %s\nSide: %s\nQuantity: %d\nFill: %.5f",
-                    GetOrderSymbolForMessage(sc, Order).GetChars(), Side,
-                    (int)Order.FilledQuantity, Order.AvgFillPrice);
-        SendTelegramMessage(sc, BotToken, ChatID, Text);
+    if (PnL.ClosedQuantity <= 0.0)
+        PnL.ClosedQuantity = (double)Fill.Quantity;
+
+    // Tick size and currency value per tick of the filled symbol
+    // (cross-trading: the fill carries the actually traded symbol).
+    double TickSize = sc.GetSymbolDataValue(SYMBOL_DATA_TICK_SIZE, Fill.Symbol);
+    double CurrencyValuePerTick = sc.GetSymbolDataValue(SYMBOL_DATA_CURRENCY_VALUE_PER_TICK, Fill.Symbol);
+
+    if (TickSize <= 0.0)
+        TickSize = sc.TickSize;
+    if (CurrencyValuePerTick <= 0.0)
+        CurrencyValuePerTick = sc.CurrencyValuePerTick;
+
+    // 1) The trade from the Trades list.
+    s_ACSTrade Trade;
+    if (GetClosedTradeForFill(sc, Fill, Trade))
+    {
+        // The entry/exit prices of the trade row are combined with the quantity
+        // that this fill actually closed, so a partial exit reports only the
+        // profit/loss of the closed part.
+        if (Trade.EntryPrice > 0.0 && Trade.ExitPrice > 0.0 && PnL.ClosedQuantity > 0.0)
+        {
+            double PriceMove = Trade.ExitPrice - Trade.EntryPrice;
+            if (Trade.TradeType < 0)
+                PriceMove = -PriceMove;   // Short trade
+
+            PnL.GrossProfitLoss = CurrencyValueForPriceMove(PriceMove, TickSize, CurrencyValuePerTick) * PnL.ClosedQuantity;
+            PnL.Available = true;
+        }
+        else if (Trade.TradeProfitLoss != 0.0)
+        {
+            // Sierra Chart deducts the commission from TradeProfitLoss when
+            // the chart setting "Use Symbol Commission Setting in Trade List
+            // and Statistics Calculations" is enabled. Add it back to get the
+            // gross value.
+            PnL.GrossProfitLoss = Trade.TradeProfitLoss
+                                + ((Trade.Commission > 0.0) ? Trade.Commission : 0.0);
+            PnL.Available = true;
+        }
+
+        if (Trade.Commission > 0.0)
+        {
+            PnL.Commission = Trade.Commission;
+            PnL.CommissionAvailable = true;
+        }
+    }
+
+    // 2) Fallback: profit/loss of the last completed trade from the position
+    //    data. This is only valid when the fill closed the whole position.
+    if (!PnL.Available && PositionData != NULL
+        && Description.IsExit && !Description.IsPartial
+        && PositionData->LastTradeProfitLoss != 0.0)
+    {
+        PnL.GrossProfitLoss = PositionData->LastTradeProfitLoss;
+        PnL.Available = true;
+    }
+
+    // 3) Commission estimate from the round turn commission of the symbol.
+    if (!PnL.CommissionAvailable)
+    {
+        const double RoundTurnCommission = (double)sc.RoundTurnCommission;
+        if (RoundTurnCommission > 0.0 && PnL.ClosedQuantity > 0.0)
+        {
+            PnL.Commission = RoundTurnCommission * PnL.ClosedQuantity;
+            PnL.CommissionAvailable = true;
+            PnL.CommissionIsEstimate = true;
+        }
+    }
+
+    return PnL;
+}
+
+// ----------------------------------------------------------------------------
+// Formats the profit/loss block of an exit fill, e.g.:
+//
+//   P/L: +212.50 | Commission: 7.62 | Net: +204.88
+// ----------------------------------------------------------------------------
+static SCString BuildExitPnLText(const s_ExitPnL& PnL)
+{
+    if (!PnL.Available && !PnL.CommissionAvailable)
+        return SCString();
+
+    SCString Text;
+
+    if (PnL.Available)
+        Text.Format("P/L: %+.2f", PnL.GrossProfitLoss);
+    else
+        Text = "P/L: n/a";
+
+    if (PnL.CommissionAvailable)
+    {
+        SCString Part;
+
+        Part.Format(" | Commission: %.2f%s",
+                    PnL.Commission,
+                    PnL.CommissionIsEstimate ? " (est.)" : "");
+        Text += Part;
+
+        if (PnL.Available)
+        {
+            Part.Format(" | Net: %+.2f", PnL.GrossProfitLoss - PnL.Commission);
+            Text += Part;
+        }
+    }
+
+    return Text;
+}
+
+// ----------------------------------------------------------------------------
+// Builds the text for one order fill, e.g.:
+//
+//   EXIT | BUY 3 MESZ5 @ 7415.00000 | Position -3 -> 0 | P/L: +212.50 | ... |
+//   Order #2730 | 2025-11-30 14:44:21
+//
+// ExitPnL may be NULL (entries, adds and fills without P/L information).
+// ----------------------------------------------------------------------------
+static SCString BuildFillText(SCStudyInterfaceRef sc,
+                              const s_SCOrderFillData& Fill,
+                              const s_FillDescription& Description,
+                              const s_ExitPnL* ExitPnL)
+{
+    SCString Position;
+    if (Description.PositionKnown)
+        Position.Format("%d -> %d",
+                        (int)Description.PositionBefore,
+                        (int)Description.PositionAfter);
+    else
+        Position = "n/a";
+
+    SCString FillDateTime;
+    FillDateTime = sc.DateTimeToString(Fill.FillDateTime.GetAsDouble(),
+                                      FLAG_DT_COMPLETE_DATETIME);
+
+    SCString Text;
+    Text.Format("%s | %s %s %s @ %.5f | Position %s",
+                Description.Kind,
+                BuySellText(Fill.BuySell),
+                QuantityToText((double)Fill.Quantity).GetChars(),
+                Fill.Symbol.GetChars(),
+                Fill.FillPrice,
+                Position.GetChars());
+
+    if (ExitPnL != NULL)
+    {
+        SCString ExitPnLText = BuildExitPnLText(*ExitPnL);
+        if (ExitPnLText.GetLength() > 0)
+        {
+            Text += " | ";
+            Text += ExitPnLText;
+        }
+    }
+
+    SCString OrderText;
+    OrderText.Format(" | Order #%u | %s",
+                     (unsigned int)Fill.InternalOrderID,
+                     FillDateTime.GetChars());
+    Text += OrderText;
+
+    return Text;
+}
+
+// ----------------------------------------------------------------------------
+// Returns the current time in the time base of the chart.
+//
+// During a replay the replay clock is used, because the fills of a replay carry
+// replay date-times. Using the wall clock there would suppress all replay
+// fills.
+// ----------------------------------------------------------------------------
+static SCDateTime GetReferenceDateTime(SCStudyInterfaceRef sc)
+{
+    if (sc.CurrentDateTimeForReplay.GetAsDouble() > 0.0)
+        return sc.CurrentDateTimeForReplay;
+
+    return sc.CurrentSystemDateTime;
+}
+
+// ----------------------------------------------------------------------------
+// Chart image on exit fills.
+//
+// sc.SaveChartImageToFileExtended() writes the image to the path and file name
+// that is passed in the SCString reference, e.g.
+// Y:\SierraChart\Images\MNQ-202612-CME-USD 2026-12-02 13_42_44.png. The file
+// has to be inside the folder that is configured under Global Settings >>
+// Paths >> Chart Image Folder.
+//
+// Important: pass the full path. If an empty string is passed, Sierra Chart
+// creates the file name itself and writes the image delayed; in this setup that
+// produced black images, while the call with an explicit path works.
+//
+// Two things are important for the image to be usable:
+//
+//   1. Sierra Chart copies the image from the desktop. If the chart window is
+//      minimized, hidden or covered by another window, the result is a black
+//      image of 1 - 2 KB instead of a real chart image.
+//   2. The capture is therefore delayed by a few seconds, so that the chart has
+//      been repainted with the exit fill before the image is taken. Afterwards
+//      the file is verified: a black image is reported in the Message Log with
+//      a hint, instead of silently storing an empty picture.
+//
+// The saved file is also the hook for a later Telegram photo upload: ACSIL can
+// only POST text (SCString is null terminated), so the binary multipart upload
+// of the image has to be done by an external service.
+// ----------------------------------------------------------------------------
+const double CHART_IMAGE_CAPTURE_DELAY_SECONDS  = 2.0;   // wait for the repaint
+const double CHART_IMAGE_VERIFY_DELAY_SECONDS   = 3.0;   // wait for the file
+const double CHART_IMAGE_TIME_TOLERANCE_SECONDS = 15.0;  // search window for the file
+const long   CHART_IMAGE_MIN_BYTES              = 4000;  // smaller = black image
+
+// ----------------------------------------------------------------------------
+// Returns the size of a file in bytes, or -1 if the file cannot be read.
+// ----------------------------------------------------------------------------
+static long GetFileSizeBytes(const SCString& PathAndFileName)
+{
+    if (PathAndFileName.GetLength() == 0)
+        return -1;
+
+    FILE* File = fopen(PathAndFileName.GetChars(), "rb");
+    if (File == NULL)
+        return -1;
+
+    long Size = -1;
+    if (fseek(File, 0, SEEK_END) == 0)
+        Size = ftell(File);
+
+    fclose(File);
+
+    return Size;
+}
+
+// ----------------------------------------------------------------------------
+// Appends a backslash to a folder path, if it does not end with a separator.
+// ----------------------------------------------------------------------------
+static SCString EnsureTrailingBackslash(SCString Path)
+{
+    const int Length = Path.GetLength();
+
+    if (Length > 0)
+    {
+        const char LastCharacter = Path.GetChars()[Length - 1];
+        if (LastCharacter != '\\' && LastCharacter != '/')
+            Path += "\\";
+    }
+
+    return Path;
+}
+
+// ----------------------------------------------------------------------------
+// Returns the folder into which Sierra Chart writes the chart images.
+//
+// The input "Chart Image Folder" wins when it is set. Otherwise the folder is
+// derived from the data files folder: Sierra Chart keeps the images in the
+// "Images" folder next to the "Data" folder, e.g. C:\SierraChart\Data\ ->
+// C:\SierraChart\Images\.
+// ----------------------------------------------------------------------------
+static SCString GetChartImageFolder(SCStudyInterfaceRef sc, const char* ConfiguredFolder)
+{
+    if (ConfiguredFolder != NULL && ConfiguredFolder[0] != '\0')
+        return EnsureTrailingBackslash(SCString(ConfiguredFolder));
+
+    SCString Folder = sc.DataFilesFolder();
+
+    int Index = Folder.GetLength() - 1;
+
+    // Skip the trailing separators of the data folder path.
+    while (Index >= 0)
+    {
+        const char Character = Folder.GetChars()[Index];
+        if (Character != '\\' && Character != '/')
+            break;
+        --Index;
+    }
+
+    // Skip the "Data" folder name.
+    while (Index >= 0)
+    {
+        const char Character = Folder.GetChars()[Index];
+        if (Character == '\\' || Character == '/')
+            break;
+        --Index;
+    }
+
+    if (Index < 1)
+        return SCString();
+
+    SCString ImageFolder = Folder.Left(Index + 1);
+    ImageFolder += "Images\\";
+
+    return ImageFolder;
+}
+
+// ----------------------------------------------------------------------------
+// Returns the newest ".png" file of the folder that was written at or after
+// NotBeforeEpochSeconds (Unix time). Sierra Chart writes the chart image
+// asynchronously and does not return its file name, so the file is searched in
+// the image folder instead.
+// ----------------------------------------------------------------------------
+static bool FindNewestChartImageFile(const SCString& Folder, double NotBeforeEpochSeconds,
+                                     SCString& PathOut, long& SizeOut)
+{
+    if (Folder.GetLength() == 0)
+        return false;
+
+    SCString Pattern = Folder;
+    Pattern += "*.png";
+
+    struct _finddata_t FileData;
+    const intptr_t FindHandle = _findfirst(Pattern.GetChars(), &FileData);
+
+    if (FindHandle == -1)
+        return false;
+
+    bool   Found = false;
+    double NewestWriteTime = 0.0;
+
+    do
+    {
+        if ((FileData.attrib & _A_SUBDIR) != 0)
+            continue;
+
+        const double WriteTime = (double)FileData.time_write;
+        if (WriteTime < NotBeforeEpochSeconds)
+            continue;
+
+        if (!Found || WriteTime >= NewestWriteTime)
+        {
+            Found = true;
+            NewestWriteTime = WriteTime;
+
+            PathOut = Folder;
+            PathOut += FileData.name;
+            SizeOut = (long)FileData.size;
+        }
+    }
+    while (_findnext(FindHandle, &FileData) == 0);
+
+    _findclose(FindHandle);
+
+    return Found;
+}
+
+// ----------------------------------------------------------------------------
+// Replaces the characters that are not allowed in a Windows file name.
+// ----------------------------------------------------------------------------
+static SCString SanitizeFileNamePart(const SCString& Text)
+{
+    SCString Result;
+    const char* P = Text.GetChars();
+
+    if (P == NULL)
+        return Result;
+
+    while (*P != '\0')
+    {
+        char Character = *P;
+
+        switch (Character)
+        {
+            case '\\':
+            case '/':
+            case ':':
+            case '*':
+            case '?':
+            case '"':
+            case '<':
+            case '>':
+            case '|':
+                Character = '_';
+                break;
+
+            default:
+                break;
+        }
+
+        char Buffer[2];
+        Buffer[0] = Character;
+        Buffer[1] = '\0';
+        Result += Buffer;
+
+        ++P;
+    }
+
+    return Result;
+}
+
+// ----------------------------------------------------------------------------
+// Builds the full path and file name of the chart image, e.g.:
+//
+//   Y:\SierraChart\Images\MNQ-202612-CME-USD 2026-12-02 13_42_44.png
+//
+// The path is passed to sc.SaveChartImageToFileExtended(): Sierra Chart uses it
+// as the target file. (With an empty string Sierra Chart generates the name
+// itself and writes the image delayed, which produced black images here.)
+// ----------------------------------------------------------------------------
+static SCString BuildChartImagePath(SCStudyInterfaceRef sc, const SCString& Folder)
+{
+    SCString BaseName = sc.Symbol;
+    if (BaseName.GetLength() == 0)
+        BaseName = sc.GetChartSymbol(sc.ChartNumber);
+
+    BaseName = SanitizeFileNamePart(BaseName);
+    if (BaseName.GetLength() == 0)
+        BaseName = "Chart";
+
+    const SCDateTime Now = GetReferenceDateTime(sc);
+
+    int Year = 0;
+    int Month = 0;
+    int Day = 0;
+    int Hour = 0;
+    int Minute = 0;
+    int Second = 0;
+    Now.GetDateTimeYMDHMS(Year, Month, Day, Hour, Minute, Second);
+
+    SCString FileName;
+    FileName.Format("%s %04d-%02d-%02d %02d_%02d_%02d",
+                    BaseName.GetChars(), Year, Month, Day, Hour, Minute, Second);
+
+    FileName += ".png";
+
+    SCString Path = Folder;
+    Path += FileName;
+
+    return Path;
+}
+
+// ----------------------------------------------------------------------------
+// Schedules the chart image for the current chart. The capture itself is done
+// by ProcessPendingChartImage() on a later update.
+// ----------------------------------------------------------------------------
+static void ScheduleExitChartImage(SCStudyInterfaceRef sc)
+{
+    double& CaptureDateTime = sc.GetPersistentDouble(PERSISTENT_IMAGE_CAPTURE_DATETIME);
+
+    if (CaptureDateTime > 0.0)
+        return;   // a capture is already pending
+
+    CaptureDateTime = GetReferenceDateTime(sc).GetAsDouble()
+                    + (CHART_IMAGE_CAPTURE_DELAY_SECONDS / 86400.0);
+}
+
+// ----------------------------------------------------------------------------
+// Cancels a pending chart image (for example when the study input is switched
+// off again).
+// ----------------------------------------------------------------------------
+static void CancelPendingChartImage(SCStudyInterfaceRef sc)
+{
+    sc.GetPersistentDouble(PERSISTENT_IMAGE_CAPTURE_DATETIME) = 0.0;
+    sc.GetPersistentDouble(PERSISTENT_IMAGE_VERIFY_DATETIME)  = 0.0;
+}
+
+// ----------------------------------------------------------------------------
+// Takes the pending chart image and verifies the written file.
+//
+// 1. The image is taken once the capture delay has passed, so the exit fill is
+//    already drawn on the chart.
+// 2. Sierra Chart writes the file asynchronously and does not return its name,
+//    therefore the newest file of the image folder is used a few seconds later.
+// 3. A black image (Sierra Chart could not copy the window from the desktop) is
+//    only about 1 - 2 KB large. Such an image is retried once and reported in
+//    the Message Log with a hint.
+// ----------------------------------------------------------------------------
+static void ProcessPendingChartImage(SCStudyInterfaceRef sc,
+                                     const s_FillNotificationSettings& Settings)
+{
+    double& CaptureDateTime = sc.GetPersistentDouble(PERSISTENT_IMAGE_CAPTURE_DATETIME);
+    double& VerifyDateTime  = sc.GetPersistentDouble(PERSISTENT_IMAGE_VERIFY_DATETIME);
+
+    if (CaptureDateTime <= 0.0 && VerifyDateTime <= 0.0)
+        return;
+
+    const double Now = GetReferenceDateTime(sc).GetAsDouble();
+
+    // 1) Take the image once the delay has passed.
+    if (CaptureDateTime > 0.0)
+    {
+        if (Now < CaptureDateTime)
+            return;
+
+        const SCString Folder = GetChartImageFolder(sc, Settings.ChartImageFolder);
+
+        if (Folder.GetLength() == 0)
+        {
+            AddLogMessage(sc, "Reward/Risk Bracket Orders: Chart image folder is unknown. "
+                              "Set the study input Chart Image Folder.", 0);
+
+            CaptureDateTime = 0.0;
+            return;
+        }
+
+        // Remember the window state: Sierra Chart captures the chart window,
+        // therefore a hidden, minimized or covered window produces a black
+        // image. The state is part of the warning below.
+        int WindowState = 0;
+        if (sc.ChartWindowIsActive != 0)
+            WindowState |= 1;
+        if (sc.GetChartWindowHandle(sc.ChartNumber) != NULL)
+            WindowState |= 2;
+        sc.GetPersistentInt(PERSISTENT_IMAGE_WINDOW_STATE) = WindowState;
+
+        // The full path and file name of the image is provided, so Sierra Chart
+        // writes the image directly to this file.
+        SCString PathAndFileName = BuildChartImagePath(sc, Folder);
+
+        sc.SaveChartImageToFileExtended(sc.ChartNumber, PathAndFileName, 0, 0, Settings.IncludeOverlays);
+
+        sc.SetPersistentSCString(PERSISTENT_IMAGE_PATH, PathAndFileName);
+        sc.GetPersistentDouble(PERSISTENT_IMAGE_REQUEST_EPOCH) = (double)time(NULL);
+
+        CaptureDateTime = 0.0;
+        VerifyDateTime  = Now + (CHART_IMAGE_VERIFY_DELAY_SECONDS / 86400.0);
+
+        return;
+    }
+
+    // 2) Verify the written file.
+    if (Now < VerifyDateTime)
+        return;
+
+    VerifyDateTime = 0.0;
+
+    const SCString Folder       = GetChartImageFolder(sc, Settings.ChartImageFolder);
+    const double   RequestEpoch = sc.GetPersistentDouble(PERSISTENT_IMAGE_REQUEST_EPOCH);
+
+    SCString PathAndFileName = sc.GetPersistentSCString(PERSISTENT_IMAGE_PATH);
+    long     Size            = (PathAndFileName.GetLength() > 0) ? GetFileSizeBytes(PathAndFileName) : -1;
+
+    if (Size < 0)
+    {
+        SCString FoundPath;
+        long     FoundSize = -1;
+
+        if (FindNewestChartImageFile(Folder, RequestEpoch - CHART_IMAGE_TIME_TOLERANCE_SECONDS,
+                                     FoundPath, FoundSize))
+        {
+            PathAndFileName = FoundPath;
+            Size            = FoundSize;
+        }
+    }
+
+    SCString LogText;
+
+    if (Size < 0)
+    {
+        LogText.Format("Reward/Risk Bracket Orders: Chart image was requested but no new PNG was found in %s. "
+                       "Check Global Settings >> Paths >> Chart Image Folder and the study input "
+                       "Chart Image Folder.",
+                       (Folder.GetLength() > 0) ? Folder.GetChars() : "(unknown folder)");
+    }
+    else if (Size < CHART_IMAGE_MIN_BYTES)
+    {
+        const int WindowState = sc.GetPersistentInt(PERSISTENT_IMAGE_WINDOW_STATE);
+
+        LogText.Format("Reward/Risk Bracket Orders: Chart image is only %ld bytes and is probably black (%s). "
+                       "At the capture time the chart window was active: %s, the window existed: %s. "
+                       "Sierra Chart copies the image from the desktop: the chart window must be visible "
+                       "(not a hidden chartbook tab, not minimized and not covered by another window). "
+                       "Disable Global Settings >> General Settings >> Destroy Chart Windows When Hidden "
+                       "so hidden charts keep their window, and make sure the chart window is really on screen.",
+                       Size, PathAndFileName.GetChars(),
+                       ((WindowState & 1) != 0) ? "yes" : "no",
+                       ((WindowState & 2) != 0) ? "yes" : "no");
+
+        if (Settings.IncludeOverlays)
+            LogText += " Set 'Chart Image Include Overlays' to No: capturing the overlays copies the desktop "
+                       "with the windows above the chart and produced black images here.";
+    }
+    else
+    {
+        LogText.Format("Reward/Risk Bracket Orders: Chart image saved: %s (%ld bytes)",
+                       PathAndFileName.GetChars(), Size);
+    }
+
+    AddLogMessage(sc, LogText, 0);
+}
+
+// ----------------------------------------------------------------------------
+// Adopts the current fill list without generating notifications.
+//
+// Used when the study is started and during a full recalculation, so that the
+// historical fills of the session are not reported again.
+// ----------------------------------------------------------------------------
+static void SyncFillMonitor(SCStudyInterfaceRef sc, int FillCount, bool UseSystemTimeFallback)
+{
+    int&    LastFillCount    = sc.GetPersistentInt(PERSISTENT_LAST_FILL_COUNT);
+    double& LastFillDateTime = sc.GetPersistentDouble(PERSISTENT_LAST_FILL_DATETIME);
+
+    LastFillCount = FillCount;
+
+    s_SCOrderFillData NewestFill;
+    if (FillCount > 0
+        && sc.GetOrderFillEntry((unsigned int)(FillCount - 1), NewestFill) != 0)
+    {
+        const double NewestFillDateTime = NewestFill.FillDateTime.GetAsDouble();
+        if (NewestFillDateTime > LastFillDateTime)
+            LastFillDateTime = NewestFillDateTime;
+
+        return;
+    }
+
+    // The fill list is still empty (Sierra Chart loads it asynchronously).
+    // Remember the current time, so that fills which are loaded later are not
+    // mistaken for new executions.
+    if (UseSystemTimeFallback && LastFillDateTime == 0.0)
+        LastFillDateTime = GetReferenceDateTime(sc).GetAsDouble();
+}
+
+// ----------------------------------------------------------------------------
+// Detects new order fills and triggers the configured notifications.
+//
+// Called once per update (on the last bar):
+//   1. Compare sc.GetOrderFillArraySize() with the last processed count.
+//   2. Read every new entry with sc.GetOrderFillEntry().
+//   3. Reconstruct the position before/after each fill.
+//   4. Report it via Message Log, alert, Telegram and/or e-mail.
+//
+// Persistent variables:
+//   PERSISTENT_LAST_FILL_COUNT    - number of fills already processed
+//   PERSISTENT_LAST_FILL_DATETIME - date-time of the newest processed fill
+// ----------------------------------------------------------------------------
+static void ProcessOrderFills(SCStudyInterfaceRef sc,
+                              const s_FillNotificationSettings& Settings)
+{
+    int&    MonitorReady     = sc.GetPersistentInt(PERSISTENT_FILL_MONITOR_READY);
+    int&    LastFillCount    = sc.GetPersistentInt(PERSISTENT_LAST_FILL_COUNT);
+    double& LastFillDateTime = sc.GetPersistentDouble(PERSISTENT_LAST_FILL_DATETIME);
+
+    const int FillCount = sc.GetOrderFillArraySize();
+
+    // First call for this study instance: adopt the existing fills silently.
+    if (!MonitorReady)
+    {
+        MonitorReady = 1;
+        SyncFillMonitor(sc, FillCount, true);
+        return;
+    }
+
+    // Full recalculation (chart opened, study settings changed, ...): adopt
+    // the fills silently instead of alarming for historical executions.
+    if (sc.IsFullRecalculation)
+    {
+        SyncFillMonitor(sc, FillCount, false);
+        return;
+    }
+
+    // The fill list was reset (trade account changed, data reset, ...).
+    if (LastFillCount > FillCount)
+    {
+        LastFillCount = FillCount;
+        return;
+    }
+
+    if (FillCount == LastFillCount)
+        return;
+
+    // 1) Read all new fills. Usually there is only one, but partial fills can
+    //    produce several entries between two chart updates.
+    std::vector<s_SCOrderFillData> NewFills;
+    for (int FillIndex = LastFillCount; FillIndex < FillCount; ++FillIndex)
+    {
+        s_SCOrderFillData Fill;
+        if (sc.GetOrderFillEntry((unsigned int)FillIndex, Fill) == 0)
+            break;                    // retry with the next update
+
+        NewFills.push_back(Fill);
+        LastFillCount = FillIndex + 1; // advance only after a successful read
+    }
+
+    if (NewFills.empty())
+        return;
+
+    const int NewFillCount = (int)NewFills.size();
+
+    // 2) Reconstruct the position before/after every fill.
+    //    The current trade position is authoritative; the fills are walked
+    //    backwards from it:
+    //      PositionAfter(last fill)  = current trade position
+    //      PositionBefore(fill)      = PositionAfter(fill) - signed quantity
+    //      PositionAfter(previous)   = PositionBefore(fill)
+    //    This is only possible when the batch reaches the newest fill.
+    std::vector<double> PositionBefore(NewFillCount, 0.0);
+    std::vector<double> PositionAfter(NewFillCount, 0.0);
+    bool PositionsKnown = false;
+
+    // The position as it is *after* all fills of this update. It is used for
+    // the profit/loss fallback via LastTradeProfitLoss.
+    s_SCPositionData PositionData;
+    bool PositionDataValid = false;
+
+    if (LastFillCount == FillCount)
+    {
+        if (sc.GetTradePosition(PositionData) > 0)
+        {
+            PositionDataValid = true;
+
+            PositionsKnown = true;
+            double RunningPosition = (double)PositionData.PositionQuantity;
+
+            for (int FillIndex = NewFillCount - 1; FillIndex >= 0; --FillIndex)
+            {
+                double SignedQuantity = 0.0;
+                if (!GetSignedFillQuantity(NewFills[FillIndex], SignedQuantity))
+                {
+                    PositionsKnown = false;
+                    break;
+                }
+
+                PositionAfter[FillIndex]  = RunningPosition;
+                PositionBefore[FillIndex] = RunningPosition - SignedQuantity;
+                RunningPosition = PositionBefore[FillIndex];
+            }
+        }
+    }
+
+    // 3) Report the new fills (chronological order).
+    SCString NotifyText;      // text for Telegram / e-mail
+    SCString FirstFillText;
+    int NotifyCount = 0;
+    bool ExitFillDetected = false;
+
+    for (int FillIndex = 0; FillIndex < NewFillCount; ++FillIndex)
+    {
+        const s_SCOrderFillData& Fill = NewFills[FillIndex];
+
+        const double FillDateTime = Fill.FillDateTime.GetAsDouble();
+
+        // Fills that are not newer than the last processed fill are history
+        // that Sierra Chart has loaded asynchronously (e.g. after a chart
+        // reload). They must not be reported a second time.
+        if (FillDateTime <= LastFillDateTime)
+            continue;
+
+        LastFillDateTime = FillDateTime;
+
+        const s_FillDescription Description = PositionsKnown
+            ? DescribeFill(PositionBefore[FillIndex], PositionAfter[FillIndex])
+            : s_FillDescription();
+
+        // Profit/loss and commissions for an exit fill. The message log
+        // entry for the exit contains them as well.
+        s_ExitPnL ExitPnL;
+        const s_ExitPnL* pExitPnL = NULL;
+
+        if (Description.IsExit || Description.IsPartial)
+        {
+            ExitFillDetected = true;
+
+            // PositionData::LastTradeProfitLoss is only used when this update
+            // contains a single fill, otherwise the value would be reported
+            // for several fills of the same update.
+            ExitPnL = GetExitPnL(sc, Fill, Description,
+                                 (PositionDataValid && NewFillCount == 1) ? &PositionData : NULL);
+            pExitPnL = &ExitPnL;
+        }
+
+        const SCString FillText = BuildFillText(sc, Fill, Description, pExitPnL);
+
+        // The Message Log always receives every new fill.
+        SCString LogText;
+        LogText.Format("Reward/Risk Bracket Orders: %s", FillText.GetChars());
+        AddLogMessage(sc, LogText, 0);
+
+        if (!ShouldNotify(Description, Settings))
+            continue;
+
+        if (NotifyCount == 0)
+            FirstFillText = FillText;
+        else
+            NotifyText += "\n";
+
+        NotifyText += FillText;
+        ++NotifyCount;
+    }
+
+    // Schedule the chart image once per update that contains an exit fill. The
+    // capture itself is done by ProcessPendingChartImage() after a short delay,
+    // so the exit fill is already drawn on the chart.
+    if (ExitFillDetected && Settings.SaveChartImage)
+        ScheduleExitChartImage(sc);
+
+    if (NotifyCount == 0)
+        return;
+
+    // sc.SetAlert() generates at most one alert per study call, therefore all
+    // fills of this update are combined into a single message.
+    if (Settings.AlertNumber > 0)
+    {
+        SCString AlertText;
+        AlertText.Format("[RR Bracket] %d fill(s): %s%s",
+                         NotifyCount,
+                         FirstFillText.GetChars(),
+                         (NotifyCount > 1) ? " (+ more)" : "");
+        sc.SetAlert(Settings.AlertNumber, sc.Index, AlertText);
+    }
+
+    if (Settings.SendTelegram
+        && Settings.TelegramBotToken != NULL && Settings.TelegramBotToken[0] != '\0'
+        && Settings.TelegramChatID != NULL && Settings.TelegramChatID[0] != '\0')
+    {
+        SCString TelegramText;
+        if (NotifyCount > 1)
+            TelegramText.Format("[RR Bracket] %d order fills\n%s",
+                                NotifyCount, NotifyText.GetChars());
+        else
+            TelegramText.Format("[RR Bracket] %s", NotifyText.GetChars());
+
+        SendTelegramMessage(sc, Settings.TelegramBotToken,
+                            Settings.TelegramChatID, TelegramText);
+    }
+
+    if (Settings.SendEmail
+        && Settings.EmailAddress != NULL && Settings.EmailAddress[0] != '\0')
+    {
+        SCString EmailText;
+        EmailText.Format("[RR Bracket] %d order fill(s)\n%s",
+                         NotifyCount, NotifyText.GetChars());
+        SendEmailNotification(sc, Settings.EmailAddress, EmailText);
     }
 }
 
 // ----------------------------------------------------------------------------
 // Builds the bracket order and sends it.
-//   Action: 1 = Buy Limit, 2 = Buy Stop Limit, 3 = Sell Limit, 4 = Sell Stop Limit
+//   Action: see BracketAction
 // ----------------------------------------------------------------------------
 static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
-                               float MaxLoss, const char* TradeAccount,
-                               int TimeInForceIndex, int RoundDown,
-                               int StopLimitOffsetTicks, int MaxQuantity)
+                               const s_BracketOrderSettings& Settings)
 {
     // 1) Read Entry / Stop / Target from the Reward/Risk tool.
     s_UseTool Tool;
     if (!GetRewardRiskTool(sc, Tool))
     {
-        SCString msg;
-        msg.Format("Reward/Risk Bracket Orders: No Reward/Risk tool found on the chart.");
-        sc.AddMessageToLog(msg, 1);
+        AddLogMessage(sc, "Reward/Risk Bracket Orders: No Reward/Risk tool found on the chart.", 1);
         return;
     }
 
@@ -272,16 +1509,15 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
     float StopPrice   = Tool.BeginValue;  // Stop Loss
     float TargetPrice = Tool.ThirdValue;  // Target
 
-    bool IsBuy = (Action == 1 || Action == 2);
+    bool IsBuy = (Action == BRACKET_ACTION_BUY_LIMIT
+                  || Action == BRACKET_ACTION_BUY_STOP_LIMIT);
 
     // 2) Check direction/geometry.
     if (IsBuy)
     {
         if (!(StopPrice < EntryPrice && TargetPrice > EntryPrice))
         {
-            SCString msg;
-            msg.Format("Reward/Risk Bracket Orders: For a BUY, Stop < Entry < Target must hold. Check the drawing.");
-            sc.AddMessageToLog(msg, 1);
+            AddLogMessage(sc, "Reward/Risk Bracket Orders: For a BUY, Stop < Entry < Target must hold. Check the drawing.", 1);
             return;
         }
     }
@@ -289,9 +1525,7 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
     {
         if (!(StopPrice > EntryPrice && TargetPrice < EntryPrice))
         {
-            SCString msg;
-            msg.Format("Reward/Risk Bracket Orders: For a SELL, Target < Entry < Stop must hold. Check the drawing.");
-            sc.AddMessageToLog(msg, 1);
+            AddLogMessage(sc, "Reward/Risk Bracket Orders: For a SELL, Target < Entry < Stop must hold. Check the drawing.", 1);
             return;
         }
     }
@@ -304,7 +1538,7 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
     double CurrencyValuePerTickForTrade = 0.0;
     GetTradeSymbolSettings(sc, TradeSymbol, TickSizeForTrade, CurrencyValuePerTickForTrade);
 
-    float RiskPerUnitInPrice = fabsf(EntryPrice - StopPrice);
+    const double RiskPerUnitInPrice = fabs((double)EntryPrice - (double)StopPrice);
 
     double RiskPerUnitInCurrency = 0.0;
     if (TickSizeForTrade > 0.0)
@@ -314,66 +1548,64 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
 
     if (RiskPerUnitInCurrency <= 0.0)
     {
-        SCString msg;
-        msg.Format("Reward/Risk Bracket Orders: Risk per unit is 0. Check stop loss and entry.");
-        sc.AddMessageToLog(msg, 1);
+        AddLogMessage(sc, "Reward/Risk Bracket Orders: Risk per unit is 0. Check stop loss and entry.", 1);
         return;
     }
 
-    float RawQuantity = MaxLoss / RiskPerUnitInCurrency;
+    const double RawQuantity = (double)Settings.MaxLoss / RiskPerUnitInCurrency;
     int Quantity = 0;
-    if (RoundDown)
-        Quantity = (int)floorf(RawQuantity);
+    if (Settings.RoundDown)
+        Quantity = (int)floor(RawQuantity);
     else
-        Quantity = (int)floorf(RawQuantity + 0.5f);
+        Quantity = (int)floor(RawQuantity + 0.5);
 
     if (Quantity < 1)
     {
-        SCString msg;
-        msg.Format("Reward/Risk Bracket Orders: Calculated quantity is less than 1 (%.3f). Increase the maximum loss or reduce the stop/entry risk.", RawQuantity);
-        sc.AddMessageToLog(msg, 1);
+        SCString Message;
+        Message.Format("Reward/Risk Bracket Orders: Calculated quantity is less than 1 (%.3f). Increase the maximum loss or reduce the stop/entry risk.", RawQuantity);
+        AddLogMessage(sc, Message, 1);
         return;
     }
 
     // Maximum value for the position size (0 = no limit).
     bool QuantityCapped = false;
-    if (MaxQuantity > 0 && Quantity > MaxQuantity)
+    if (Settings.MaxQuantity > 0 && Quantity > Settings.MaxQuantity)
     {
-        Quantity = MaxQuantity;
+        Quantity = Settings.MaxQuantity;
         QuantityCapped = true;
     }
 
     // 4) Assemble the order.
     s_SCNewOrder NewOrder;
     NewOrder.OrderQuantity = Quantity;   // s_SCNewOrder::OrderQuantity is a double
-    NewOrder.TimeInForce   = (TimeInForceIndex == 0) ? SCT_TIF_DAY : SCT_TIF_GOOD_TILL_CANCELED;
+    NewOrder.TimeInForce   = (Settings.TimeInForceIndex == 0) ? SCT_TIF_DAY : SCT_TIF_GOOD_TILL_CANCELED;
 
-    if (TradeAccount != NULL && TradeAccount[0] != '\0')
-        NewOrder.TradeAccount = TradeAccount;
+    if (Settings.TradeAccount != NULL && Settings.TradeAccount[0] != '\0')
+        NewOrder.TradeAccount = Settings.TradeAccount;
 
     // Entry order type.
     switch (Action)
     {
-        case 1: // Buy Limit
+        case BRACKET_ACTION_BUY_LIMIT:
             NewOrder.OrderType = SCT_ORDERTYPE_LIMIT;
             NewOrder.Price1 = EntryPrice;
             break;
 
-        case 2: // Buy Stop Limit
+        case BRACKET_ACTION_BUY_STOP_LIMIT:
             NewOrder.OrderType = SCT_ORDERTYPE_STOP_LIMIT;
-            NewOrder.Price1 = EntryPrice;                                         // Stop (trigger)
-            NewOrder.Price2 = EntryPrice + StopLimitOffsetTicks * TickSizeForTrade; // Limit
+            NewOrder.Price1 = EntryPrice;                                          // Stop (trigger)
+            NewOrder.Price2 = EntryPrice + Settings.StopLimitOffsetTicks * TickSizeForTrade; // Limit
             break;
 
-        case 3: // Sell Limit
+        case BRACKET_ACTION_SELL_LIMIT:
             NewOrder.OrderType = SCT_ORDERTYPE_LIMIT;
             NewOrder.Price1 = EntryPrice;
             break;
 
-        case 4: // Sell Stop Limit
+        case BRACKET_ACTION_SELL_STOP_LIMIT:
             NewOrder.OrderType = SCT_ORDERTYPE_STOP_LIMIT;
-            NewOrder.Price1 = EntryPrice;                                         // Stop (trigger)
-            NewOrder.Price2 = EntryPrice - StopLimitOffsetTicks * TickSizeForTrade; // Limit
+            NewOrder.Price1 = EntryPrice;                                          // Stop (trigger)
+            NewOrder.Price2 = EntryPrice - Settings.StopLimitOffsetTicks * TickSizeForTrade; // Limit
             break;
 
         default:
@@ -386,7 +1618,8 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
     NewOrder.AttachedOrderStop1Type   = SCT_ORDERTYPE_STOP;   // Standard, set for clarity
     NewOrder.AttachedOrderTarget1Type = SCT_ORDERTYPE_LIMIT;  // Standard, set for clarity
 
-    // 5) Submit.
+    // 5) Submit. The executed fills are detected later through the order fill
+    //    list (see ProcessOrderFills()); no order ID has to be remembered.
     int Result = 0;
     if (IsBuy)
         Result = sc.BuyEntry(NewOrder);
@@ -395,38 +1628,27 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
 
     if (Result > 0)
     {
-        // Remember the order IDs (for the Telegram fill notification).
-        // When a new bracket is submitted, the reported IDs are reset so that
-        // the new bracket is notified freshly again.
-        sc.GetPersistentInt(10) = NewOrder.InternalOrderID;
-        sc.GetPersistentInt(11) = NewOrder.Stop1InternalOrderID;
-        sc.GetPersistentInt(12) = NewOrder.Target1InternalOrderID;
-        sc.GetPersistentInt(13) = 0;              // Reset NotifiedEntry
-        sc.GetPersistentInt(14) = 0;              // Reset NotifiedStop
-        sc.GetPersistentInt(15) = 0;              // Reset NotifiedTarget
-        sc.GetPersistentInt(16) = IsBuy ? 1 : 0;  // Remember side (Long/Short)
-
         const char* ActionName =
-            (Action == 1) ? "Buy Limit" :
-            (Action == 2) ? "Buy Stop Limit" :
-            (Action == 3) ? "Sell Limit" : "Sell Stop Limit";
+            (Action == BRACKET_ACTION_BUY_LIMIT)       ? "Buy Limit" :
+            (Action == BRACKET_ACTION_BUY_STOP_LIMIT)  ? "Buy Stop Limit" :
+            (Action == BRACKET_ACTION_SELL_LIMIT)      ? "Sell Limit" : "Sell Stop Limit";
 
-        SCString msg;
-        msg.Format("Reward/Risk Bracket Orders: %s | Symbol=%s | Quantity=%d%s | Entry=%.5f | Stop=%.5f | Target=%.5f | Risk/Unit=%.2f | Max. Loss=%.2f",
-                   ActionName, TradeSymbol.GetChars(), Quantity,
-                   QuantityCapped ? " (capped)" : "",
-                   EntryPrice, StopPrice, TargetPrice,
-                   RiskPerUnitInCurrency, MaxLoss);
-        sc.AddMessageToLog(msg, 1);
+        SCString Message;
+        Message.Format("Reward/Risk Bracket Orders: %s | Symbol=%s | Quantity=%d%s | Entry=%.5f | Stop=%.5f | Target=%.5f | Risk/Unit=%.2f | Max. Loss=%.2f",
+                       ActionName, TradeSymbol.GetChars(), Quantity,
+                       QuantityCapped ? " (capped)" : "",
+                       EntryPrice, StopPrice, TargetPrice,
+                       RiskPerUnitInCurrency, Settings.MaxLoss);
+        AddLogMessage(sc, Message, 1);
     }
     else
     {
         const char* ErrorText = sc.GetTradingErrorTextMessage(Result);
 
-        SCString msg;
-        msg.Format("Reward/Risk Bracket Orders: Order ignored (Code %d): %s",
-                   Result, (ErrorText != NULL) ? ErrorText : "Unknown error");
-        sc.AddMessageToLog(msg, 1);
+        SCString Message;
+        Message.Format("Reward/Risk Bracket Orders: Order ignored (Code %d): %s",
+                       Result, (ErrorText != NULL) ? ErrorText : "Unknown error");
+        AddLogMessage(sc, Message, 1);
     }
 }
 
@@ -446,8 +1668,14 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
     SCInputRef Input_TelegramBotToken     = sc.Input[8];
     SCInputRef Input_TelegramChatID       = sc.Input[9];
     SCInputRef Input_NotifyEntryFill      = sc.Input[10];
-    SCInputRef Input_NotifyStopFill       = sc.Input[11];
-    SCInputRef Input_NotifyTargetFill     = sc.Input[12];
+    SCInputRef Input_NotifyExitFill       = sc.Input[11];
+    SCInputRef Input_NotifyPartialFill    = sc.Input[12];
+    SCInputRef Input_AlertNumber          = sc.Input[13];
+    SCInputRef Input_SendEmail            = sc.Input[14];
+    SCInputRef Input_EmailAddress         = sc.Input[15];
+    SCInputRef Input_SaveChartImage       = sc.Input[16];
+    SCInputRef Input_ImageIncludeOverlays = sc.Input[17];
+    SCInputRef Input_ChartImageFolder     = sc.Input[18];
 
     if (sc.SetDefaults)
     {
@@ -459,7 +1687,10 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
             "chart, the entries Buy Limit, Buy Stop Limit, Sell Limit and Sell Stop Limit "
             "appear in the context menu. On click, the position size "
             "(Maximum Loss / |Entry - Stop|) is calculated and the trade is sent as a "
-            "bracket order.";
+            "bracket order. Executed fills are reported in the Message Log and can "
+            "additionally trigger an alert, a Telegram message and an e-mail. For "
+            "exits the realized profit/loss, the commissions and the net result are "
+            "included and a chart image can be saved to a file.";
 
         sc.AutoLoop    = 1;
         sc.GraphRegion = 0;
@@ -468,6 +1699,11 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
         // trading to 1 contract by default (sc.MaximumPositionAllowed = 1).
         // A large default value prevents larger orders from being rejected.
         sc.MaximumPositionAllowed = 1000000;
+
+        // Required so that Sierra Chart maintains the trade statistics and
+        // the order fill list (sc.GetOrderFillArraySize() /
+        // sc.GetOrderFillEntry()) for this study.
+        sc.MaintainTradeStatisticsAndTradesData = 1;
 
         Input_MaxLoss.Name = "Maximum Loss (Currency)";
         Input_MaxLoss.SetFloat(500.0f);
@@ -504,13 +1740,32 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
         Input_TelegramChatID.SetString("");
 
         Input_NotifyEntryFill.Name = "Notify on Entry Fill";
-        Input_NotifyEntryFill.SetYesNo(0);
+        Input_NotifyEntryFill.SetYesNo(1);
 
-        Input_NotifyStopFill.Name = "Notify on Stop Fill";
-        Input_NotifyStopFill.SetYesNo(1);
+        Input_NotifyExitFill.Name = "Notify on Exit Fill";
+        Input_NotifyExitFill.SetYesNo(1);
 
-        Input_NotifyTargetFill.Name = "Notify on Target Fill";
-        Input_NotifyTargetFill.SetYesNo(1);
+        Input_NotifyPartialFill.Name = "Notify on Partial Fill";
+        Input_NotifyPartialFill.SetYesNo(0);
+
+        Input_AlertNumber.Name = "Alert Sound Number (0 = no alert)";
+        Input_AlertNumber.SetInt(1);
+        Input_AlertNumber.SetIntLimits(0, 150);
+
+        Input_SendEmail.Name = "Send E-mail Notifications";
+        Input_SendEmail.SetYesNo(0);
+
+        Input_EmailAddress.Name = "E-mail Address";
+        Input_EmailAddress.SetString("");
+
+        Input_SaveChartImage.Name = "Save Chart Image on Exit";
+        Input_SaveChartImage.SetYesNo(0);
+
+        Input_ImageIncludeOverlays.Name = "Chart Image Include Overlays";
+        Input_ImageIncludeOverlays.SetYesNo(0);
+
+        Input_ChartImageFolder.Name = "Chart Image Folder (blank = automatic)";
+        Input_ChartImageFolder.SetString("");
 
         return;
     }
@@ -526,11 +1781,11 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
     sc.MaximumPositionAllowed = (MaxQuantitySetting > 0) ? MaxQuantitySetting : 1000000;
 
     // Persistent menu IDs (per chart/study instance).
-    int& MenuID_BuyLimit      = sc.GetPersistentInt(1);
-    int& MenuID_BuyStopLimit  = sc.GetPersistentInt(2);
-    int& MenuID_SellLimit     = sc.GetPersistentInt(3);
-    int& MenuID_SellStopLimit = sc.GetPersistentInt(4);
-    int& WasRewardRiskPresent = sc.GetPersistentInt(5);
+    int& MenuID_BuyLimit      = sc.GetPersistentInt(PERSISTENT_MENU_BUY_LIMIT);
+    int& MenuID_BuyStopLimit  = sc.GetPersistentInt(PERSISTENT_MENU_BUY_STOP_LIMIT);
+    int& MenuID_SellLimit     = sc.GetPersistentInt(PERSISTENT_MENU_SELL_LIMIT);
+    int& MenuID_SellStopLimit = sc.GetPersistentInt(PERSISTENT_MENU_SELL_STOP_LIMIT);
+    int& WasRewardRiskPresent = sc.GetPersistentInt(PERSISTENT_REWARD_RISK_PRESENT);
 
     // Add the context menu entries once (idempotent: same text -> same ID).
     if (MenuID_BuyLimit <= 0)
@@ -552,8 +1807,8 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
         return;
     }
 
-    // Show/hide only on the last bar (once per chart update) and only when the
-    // state has changed.
+    // Show/hide the menu entries only on the last bar (once per chart update)
+    // and only when the state has changed.
     if (sc.Index == sc.ArraySize - 1)
     {
         s_UseTool ProbeTool;
@@ -571,38 +1826,52 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
             WasRewardRiskPresent = PresentNow;
         }
 
-        // Telegram notification on Entry/Stop/Target fill.
-        const char* TelegramBotToken = Input_TelegramBotToken.GetString();
-        const char* TelegramChatID   = Input_TelegramChatID.GetString();
-        if (Input_SendTelegram.GetYesNo()
-            && TelegramBotToken != NULL && TelegramBotToken[0] != '\0'
-            && TelegramChatID != NULL && TelegramChatID[0] != '\0')
-        {
-            CheckForOrderFills(sc, TelegramBotToken, TelegramChatID,
-                               Input_NotifyEntryFill.GetYesNo(),
-                               Input_NotifyStopFill.GetYesNo(),
-                               Input_NotifyTargetFill.GetYesNo());
-        }
+        // Report newly executed order fills.
+        s_FillNotificationSettings FillSettings;
+        FillSettings.NotifyEntry      = Input_NotifyEntryFill.GetYesNo();
+        FillSettings.NotifyExit       = Input_NotifyExitFill.GetYesNo();
+        FillSettings.NotifyPartial    = Input_NotifyPartialFill.GetYesNo();
+        FillSettings.AlertNumber      = Input_AlertNumber.GetInt();
+        FillSettings.SendTelegram     = Input_SendTelegram.GetYesNo();
+        FillSettings.TelegramBotToken = Input_TelegramBotToken.GetString();
+        FillSettings.TelegramChatID   = Input_TelegramChatID.GetString();
+        FillSettings.SendEmail        = Input_SendEmail.GetYesNo();
+        FillSettings.EmailAddress     = Input_EmailAddress.GetString();
+        FillSettings.SaveChartImage   = Input_SaveChartImage.GetYesNo();
+        FillSettings.IncludeOverlays  = Input_ImageIncludeOverlays.GetYesNo();
+        FillSettings.ChartImageFolder = Input_ChartImageFolder.GetString();
+
+        ProcessOrderFills(sc, FillSettings);
+
+        // The chart image of an exit fill is taken on a later update, so the
+        // exit is already visible on the chart. This also runs when no fills
+        // are reported (the pending capture simply continues).
+        if (FillSettings.SaveChartImage)
+            ProcessPendingChartImage(sc, FillSettings);
+        else
+            CancelPendingChartImage(sc);
     }
 
     // Handle a click on a context menu entry.
     if (sc.MenuEventID != 0)
     {
-        int Action = 0;
-        if (sc.MenuEventID == MenuID_BuyLimit) Action = 1;
-        else if (sc.MenuEventID == MenuID_BuyStopLimit) Action = 2;
-        else if (sc.MenuEventID == MenuID_SellLimit) Action = 3;
-        else if (sc.MenuEventID == MenuID_SellStopLimit) Action = 4;
+        int Action = BRACKET_ACTION_NONE;
+        if (sc.MenuEventID == MenuID_BuyLimit)           Action = BRACKET_ACTION_BUY_LIMIT;
+        else if (sc.MenuEventID == MenuID_BuyStopLimit)  Action = BRACKET_ACTION_BUY_STOP_LIMIT;
+        else if (sc.MenuEventID == MenuID_SellLimit)     Action = BRACKET_ACTION_SELL_LIMIT;
+        else if (sc.MenuEventID == MenuID_SellStopLimit) Action = BRACKET_ACTION_SELL_STOP_LIMIT;
 
-        if (Action != 0)
+        if (Action != BRACKET_ACTION_NONE)
         {
-            SubmitBracketOrder(sc, Action,
-                               Input_MaxLoss.GetFloat(),
-                               Input_TradeAccount.GetString(),
-                               Input_TimeInForce.GetIndex(),
-                               Input_RoundDown.GetYesNo(),
-                               Input_StopLimitOffsetTicks.GetInt(),
-                               Input_MaxQuantity.GetInt());
+            s_BracketOrderSettings OrderSettings;
+            OrderSettings.MaxLoss              = Input_MaxLoss.GetFloat();
+            OrderSettings.TradeAccount         = Input_TradeAccount.GetString();
+            OrderSettings.TimeInForceIndex     = Input_TimeInForce.GetIndex();
+            OrderSettings.RoundDown            = Input_RoundDown.GetYesNo();
+            OrderSettings.StopLimitOffsetTicks = Input_StopLimitOffsetTicks.GetInt();
+            OrderSettings.MaxQuantity          = Input_MaxQuantity.GetInt();
+
+            SubmitBracketOrder(sc, Action, OrderSettings);
         }
     }
 }

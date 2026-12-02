@@ -46,10 +46,13 @@ risk-weighted **bracket order** (Entry + Stop Loss + Target).
    trade symbol**. The order itself is automatically sent for the trade symbol
    (Sierra Chart uses that symbol for all trading functions).
 
-5. **Telegram notification**
-   When the attached stop loss or target (optionally also the entry) is filled,
-   a message is automatically sent via the Telegram Bot API – see the
-   "Telegram notification" section.
+5. **Order fill notifications**
+   Every executed fill is detected through the Sierra Chart order fill list and
+   reported in the **Message Log**. Optionally an **alert sound** (Alerts
+   Manager), a **Telegram** message and an **e-mail** can be triggered – see the
+   "Order fill notifications" section. For exits the **profit/loss**, the
+   **commissions** and the **net result** are part of the message, and a
+   **chart image** can be saved on every exit.
 
 ## Inputs (Study Settings)
 
@@ -65,9 +68,15 @@ risk-weighted **bracket order** (Entry + Stop Loss + Target).
 | Send Telegram Notifications | Yes/No | No | **Master switch** for the Telegram notification |
 | Telegram Bot Token | Text | empty | Bot token from @BotFather |
 | Telegram Chat ID | Text | empty | Target chat (personal ID, group ID or @channelname) |
-| Notify on Entry Fill | Yes/No | No | Additionally notify on entry fill |
-| Notify on Stop Fill | Yes/No | Yes | Notify on stop-loss fill |
-| Notify on Target Fill | Yes/No | Yes | Notify on target fill |
+| Notify on Entry Fill | Yes/No | Yes | Notify when a fill opens or increases the position |
+| Notify on Exit Fill | Yes/No | Yes | Notify when a fill closes the position (stop or target) |
+| Notify on Partial Fill | Yes/No | No | Notify on partial executions and partial exits |
+| Alert Sound Number (0 = no alert) | Integer | 1 | Alert sound 1–150 for `sc.SetAlert()`; 0 = Alert Manager entry only |
+| Send E-mail Notifications | Yes/No | No | **Master switch** for the e-mail notification |
+| E-mail Address | Text | empty | Recipient of the e-mail notifications |
+| Save Chart Image on Exit | Yes/No | No | Saves a PNG of the chart window to the **Chart Image Folder** on every exit fill |
+| Chart Image Include Overlays | Yes/No | No | Yes = the image also contains the windows placed above the chart |
+| Chart Image Folder (blank = automatic) | Text | empty | Folder in which the PNG files are searched; empty = `…\Images\` next to the Sierra Chart `Data` folder |
 
 ## Requirements for real orders
 
@@ -115,20 +124,163 @@ risk-weighted **bracket order** (Entry + Stop Loss + Target).
    (e.g. **RR Auto Size: Buy Limit Bracket**).
 4. The study reports the calculated quantity and prices in the **Message Log**.
 
-## Telegram notification (stop loss / target)
+## Order fill notifications
 
-When the attached stop loss or target (optionally also the entry) is
-**filled**, the study automatically sends a Telegram message – for example:
+Sierra Chart does not provide an event callback for executed trades in ACSIL.
+The study therefore polls the order fill list on every chart update:
+
+1. `sc.GetOrderFillArraySize()` returns the number of fills of the chart's
+   trade account.
+2. The study remembers how many fills it has already processed in a persistent
+   variable (`sc.GetPersistentInt`).
+3. As soon as the size has increased, every new entry is read with
+   `sc.GetOrderFillEntry()` into an `s_SCOrderFillData` structure.
+4. That structure provides symbol, side, quantity, fill price and the internal
+   order ID, so **no order IDs have to be stored** by the study.
+5. To tell an entry from an exit, the position before and after the fill is
+   reconstructed from `sc.GetTradePosition()` and the signed fill quantity
+   (several fills of one update are walked backwards from the current
+   position). `s_SCOrderFillData::TradePositionQuantity` is deliberately not
+   used for that – it contains the position change of the fill (its signed
+   quantity), not the account position.
+
+`sc.MaintainTradeStatisticsAndTradesData = true` is set in the study defaults,
+which is required so that Sierra Chart maintains the fill list **and the Trades
+list** (used for the profit/loss of an exit) for the study.
+
+### Message Log
+
+Every new fill is written to the Message Log (`sc.AddMessageToLog`), e.g.:
 
 ```
-[RR Bracket] STOP-LOSS triggered
-Symbol: MESZ5
-Side: Short
-Quantity: 2
-Fill: 6012.25
+Reward/Risk Bracket Orders: EXIT | SELL 2 MESZ5 @ 6012.25000 | Position 2 -> 0 | P/L: +212.50 | Commission: 7.62 | Net: +204.88 | Order #4711 | 2025-11-30 14:44:21
 ```
 
-### Setup
+The event type is derived from the trade position before and after the fill:
+
+| Event | Meaning |
+|---|---|
+| `ENTRY` | position was flat and is opened |
+| `ADD` | position is increased |
+| `PARTIAL EXIT` | position is reduced but not closed |
+| `EXIT` | position is closed (stop or target) |
+| `REVERSE` | position is closed and a new one in the opposite direction is opened |
+
+### Profit/loss and commissions on exits
+
+Every fill that closes or reduces a position (`EXIT`, `PARTIAL EXIT` and the
+closing part of a `REVERSE`) gets a profit/loss block in the message:
+
+```
+EXIT | SELL 2 MESZ5 @ 6012.25000 | Position 2 -> 0 | P/L: +212.50 | Commission: 7.62 | Net: +204.88 | Order #4711 | ...
+```
+
+- **P/L** is the realized gross profit/loss of the closed quantity. The study
+  searches the trade that the fill closed in the chart's **Trades list**
+  (`sc.GetTradeListSize()` / `sc.GetTradeListEntry()`) – first by the exit
+  order ID, then by the close date-time. The gross value is calculated from the
+  entry and exit price of that trade with the **tick size** and the **currency
+  value per tick** of the traded symbol, so it also works with cross-trading.
+- **Commission** is taken from the Trades list when Sierra Chart provides it.
+  Otherwise the **Round Turn Commission** of the symbol
+  (`sc.RoundTurnCommission`, configured under **Global Settings → Symbol
+  Settings**) is used and marked with `(est.)`:
+  `Commission: 7.62 (est.)`.
+- **Net** = P/L − commission.
+
+Notes:
+
+- For the Trades list to know the commission, the chart setting
+  **Chart → Chart Settings → Trading → Use Symbol Commission Setting in Trade
+  List and Statistics Calculations** must be set to **Yes**. Without it the
+  study falls back to the estimate described above.
+- If the trade cannot be found in the Trades list (for example during a
+  **Bar Replay**, or when the fill belongs to a trade account that the chart's
+  Trades list does not contain), the profit/loss of the last completed trade
+  from `sc.GetTradePosition()` is used. If that value is not available either,
+  the message shows `P/L: n/a` instead of a wrong number.
+- The block is also written to the Message Log and is part of the e-mail and
+  alert text, not only of the Telegram message.
+- The currency is not formatted with a symbol, because Sierra Chart does not
+  provide the currency of the trade account in ACSIL.
+
+### Chart image (screenshot) on exit
+
+Set **Save Chart Image on Exit = Yes** to save a PNG of the chart window on
+every exit fill. The study uses `sc.SaveChartImageToFileExtended()`; the file
+is written into the **Chart Image Folder** configured under
+**Global Settings → Paths → Chart Image Folder**, and the full path is
+written to the Message Log:
+
+```
+Reward/Risk Bracket Orders: Chart image saved: Y:\SierraChart\Images\MNQ-202612-CME-USD 2026-12-02 13_42_44.png (18421 bytes)
+```
+
+- The capture is **delayed by about 2 seconds** after the exit fill, so the
+  chart has been repainted and the exit is visible on the image.
+- The study builds the **full path and file name** itself
+  (`<Chart Image Folder>\<Symbol> <date> <time>.png`) and passes it to
+  `sc.SaveChartImageToFileExtended()`. That is how the function is meant to be
+  used (same as in the working reference studies); with an empty string Sierra
+  Chart generates the name itself and writes the image delayed, which produced
+  black images. If Sierra Chart nevertheless writes to another file name, the
+  newest `.png` of the image folder is used instead (see the **Chart Image
+  Folder** input; empty = `…\Images\` next to the Sierra Chart `Data` folder).
+- **Sierra Chart copies the image from the desktop.** If the chart window is
+  minimized, hidden or covered by another window, the file is a black image of
+  only about 1–2 KB. The study detects this and writes a warning with the file
+  path to the Message Log:
+
+  ```
+  Reward/Risk Bracket Orders: Chart image is only 1598 bytes and is probably black (Y:\SierraChart\Images\NQ-202612-CME 2026-12-02 14_01_41.png). At the capture time the chart window was active: no, the window existed: yes. Sierra Chart copies the image from the desktop: the chart window must be visible (not a hidden chartbook tab, not minimized and not covered by another window). Disable Global Settings >> General Settings >> Destroy Chart Windows When Hidden so hidden charts keep their window, and make sure the chart window is really on screen.
+  ```
+
+  The warning contains the window state at the capture time
+  (`window active: yes/no`, `window existed: yes/no`), which shows whether the
+  chart was reachable for the capture. If **Chart Image Include Overlays** is
+  **Yes**, the warning asks to set it to **No** as well. Keep the chart window visible and in
+  front when an exit can happen (and disable
+  **Global Settings → General Settings → Destroy Chart Windows When Hidden** so
+  charts in other chartbook tabs are not destroyed). If the image is still black
+  although the chart is visible, disable
+  **Global Settings → Graphics Settings → Other → Use OpenGL for Chart
+  Graphics** and restart Sierra Chart – OpenGL chart rendering is a known
+  source of black image captures (especially under Wine/CrossOver).
+- **Chart Image Include Overlays = Yes** also captures the windows placed above
+  the chart (i.e. the chart window including overlays). This mode copies the
+  desktop together with the overlaying windows and produced **black images** in
+  a Wine/CrossOver setup – keep it at **No** unless the overlays are really
+  needed. With **No** (default) the chart itself is drawn into the image.
+- The image is taken once per update that contains an exit fill, independent of
+  the notification inputs.
+
+> **Sending the image to Telegram is not part of this version yet.** ACSIL can
+> only send text with `sc.MakeHTTPPOSTRequest()` (`SCString` is null
+> terminated), so the binary `multipart/form-data` upload that the Telegram
+> `sendPhoto` method requires cannot be done from the study itself. The saved
+> file is the hook for the next step: either a small local bridge (for example
+> an n8n webhook that receives the image and sends it with a Telegram node) or
+> an external `curl` call. The Telegram text message is sent directly and
+> unchanged.
+
+### Alert sound and Alerts Manager
+
+If **Alert Sound Number** is greater than 0, `sc.SetAlert()` is called for every
+update that contains new fills. The message is written to
+**Window → Alert Manager → Log** and the configured sound is played.
+
+> **Important:** assign a sound file to the chosen alert number under
+> **Global Settings → General Settings → Alerts** and make sure it is not muted,
+> otherwise the alert is logged without a sound.
+
+### Telegram
+
+Set **Send Telegram Notifications = Yes**, enter the bot token and the chat ID.
+A message like this is sent for each detected fill:
+
+```
+[RR Bracket] EXIT | SELL 2 MESZ5 @ 6012.25000 | Position 2 -> 0 | P/L: +212.50 | Commission: 7.62 | Net: +204.88 | Order #4711 | ...
+```
 
 1. **Create a bot:** In Telegram, create a new bot with **@BotFather**.
    BotFather returns a **token** (e.g. `123456789:AAE...`). Enter it in the
@@ -144,25 +296,58 @@ Fill: 6012.25
    **@userinfobot** returns your own chat ID. For groups/channels, add the bot
    to the group or as a channel administrator and use the group/channel ID
    (often negative, e.g. `-1001234567890`), or the public `@channelname`.
-3. In the study settings, set **Send Telegram Notifications = Yes** and enable
-   the individual notifications you want (Entry/Stop/Target).
-4. Whether sending works is shown in the **Message Log**
+3. Whether sending works is shown in the **Message Log**
    (`Telegram sendMessage Result=…`).
 
-### Notes
+The bot token is a **secret**: never commit it to source control, only enter it
+in the study settings (chartbook). Sending uses the native ACSIL function
+`sc.MakeHTTPPOSTRequest()` directly to the Telegram Bot API; no separate service
+is needed.
 
-- The bot token is a **secret**: never commit it to source control, only enter
-  it in the study settings (chartbook).
-- The **most recently placed** bracket order (Entry + Stop + Target) is
-  monitored. When a new bracket is submitted, the old IDs are replaced.
-- Sending uses the native ACSIL function `sc.MakeHTTPPOSTRequest()` directly to
-  the Telegram Bot API; no separate service is needed.
+### E-mail
+
+Set **Send E-mail Notifications = Yes** and enter the recipient in
+**E-mail Address**. Sending uses `sc.SendEmailMessage()` and therefore requires
+the e-mail settings in Sierra Chart
+(**Global Settings → General Settings → E-mail**).
+
+### Notes on fill detection
+
+- **Historical fills are not replayed.** The fill list is adopted silently when
+  the study is started and during a full recalculation
+  (`sc.IsFullRecalculation`), so opening the chart or changing study settings
+  does not trigger alarms for fills that have already happened.
+- **Asynchronously loaded fills are ignored.** Sierra Chart loads the fill list
+  after a chart reload with a delay. Only fills that are newer than the last
+  processed fill are reported, so a reload does not produce duplicate messages.
+- **Partial fills** change `sc.GetOrderFillArraySize()` on every partial
+  execution. Enable **Notify on Partial Fill** if partial executions should
+  raise an alert as well.
+- **Position data:** the entry/exit classification uses the trade position of
+  the chart (`sc.GetTradePosition()`). If Sierra Chart provides no position
+  data (rare), the fill is reported as plain `FILL` with `Position n/a` and is
+  always notified.
+- **Replay:** during a Bar Replay the replay clock is used as the time base, so
+  simulated replay fills are reported as well.
+- **All fills of the chart's trade account are reported**, including manual
+  trades made in the Trade Window, because the study no longer filters by order
+  ID. The fill's own symbol is included in the message.
+- Fills are shown in the Message Log even when alert, Telegram and e-mail are
+  disabled or filtered out by the "Notify on …" inputs.
 - Works in **simulation and live** (as long as auto trading is enabled).
 - The message texts are deliberately kept ASCII so that the source encoding
   stays safe during remote builds.
+- **Profit/loss, commission and net** are only appended for fills that close or
+  reduce a position, never for entries and adds.
+- The **chart image** is saved with the chart as it is currently displayed
+  (time range, studies, drawings), not with a historical state at the time of
+  the exit.
 
 ## Notes
 
+- **No order IDs are stored.** Fill detection is based entirely on the order
+  fill list, so a notification also works after the order has left the Orders
+  list (e.g. after a reconnect) and no persistent state has to be kept in sync.
 - **Why was more than 1 contract not possible?** For auto trading, Sierra Chart
   limits the maximum position size to **1** contract by default
   (`sc.MaximumPositionAllowed = 1`). The study now sets this value to the
@@ -184,3 +369,32 @@ The study uses the ACSIL function `sc.GetSelectedUserDrawnDrawingFromChart()`
 older Sierra Chart version because of it, simply comment out the corresponding
 block in `GetRewardRiskTool()` – the fallback via `sc.GetUserDrawnChartDrawing()`
 is sufficient.
+
+The profit/loss block uses `sc.GetTradeListSize()` / `sc.GetTradeListEntry()` and
+the chart image uses `sc.SaveChartImageToFileExtended()` and the persistent
+string functions (`sc.GetPersistentSCString()` / `sc.SetPersistentSCString()`).
+If the build fails on an older Sierra Chart version because of these functions,
+comment out the call to `ProcessPendingChartImage()` (image) respectively the
+trade-list lookup in `GetExitPnL()` – the P/L then falls back to
+`s_SCPositionData::LastTradeProfitLoss` and the commission to
+`sc.RoundTurnCommission`.
+
+### Upgrading from the previous version
+
+The order fill handling was reworked: the study no longer stores internal order
+IDs (and therefore no longer needs the "most recently placed bracket" state).
+The inputs 11 and 12 were renamed – formerly **Notify on Stop Fill** and
+**Notify on Target Fill**, now **Notify on Exit Fill** and **Notify on Partial
+Fill**. Sierra Chart keeps the old Yes/No values for these input positions, so
+check the notification inputs once after replacing the DLL.
+
+The profit/loss block and the chart image are new. Two inputs were **appended**
+at the end of the input list (**Save Chart Image on Exit**, **Chart Image
+Include Overlays**), so all existing inputs keep their position and value. After
+replacing the DLL, set **Save Chart Image on Exit** if the image should be
+written; the profit/loss block is always active for exits and needs no input.
+
+For correct commissions make sure that
+**Chart → Chart Settings → Trading → Use Symbol Commission Setting in Trade
+List and Statistics Calculations** is set to **Yes** and that the **Round Turn
+Commission** is configured in the symbol settings.
