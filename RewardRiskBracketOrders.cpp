@@ -1,5 +1,9 @@
 // ============================================================================
 // Reward/Risk Bracket Orders
+// 
+// RewardRiskBracketOrders.cpp
+// Copyright (c) 2026 Ralf Schoeppe
+// Licensed under the MIT License (see LICENSE file for details)
 // ============================================================================
 //
 // Sierra Chart ACSIL study.
