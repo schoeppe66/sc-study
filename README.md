@@ -453,3 +453,8 @@ For correct commissions make sure that
 **Chart → Chart Settings → Trading → Use Symbol Commission Setting in Trade
 List and Statistics Calculations** is set to **Yes** and that the **Round Turn
 Commission** is configured in the symbol settings.
+
+## Lizenz
+
+Dieses Projekt steht unter der **MIT-Lizenz**. Weitere Informationen findest du
+in der Datei [LICENSE](LICENSE).
