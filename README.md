@@ -47,12 +47,14 @@ risk-weighted **bracket order** (Entry + Stop Loss + Target).
    (Sierra Chart uses that symbol for all trading functions).
 
 5. **Order fill notifications**
-   Every executed fill is detected through the Sierra Chart order fill list and
-   reported in the **Message Log**. Optionally an **alert sound** (Alerts
-   Manager), a **Telegram** message and an **e-mail** can be triggered – see the
-   "Order fill notifications" section. For exits the **profit/loss**, the
-   **commissions** and the **net result** are part of the message, and a
-   **chart image** can be saved on every exit.
+   Executed fills are detected through the Sierra Chart order fill list and
+   reported in the **Message Log**. All executions of one order are summarized
+   into a **single message per trade event** (total quantity, average fill price
+   – e.g. `BUY 10 M2K-202612-CME-USD @ 2771.02000 (avg. of 3 fills)`). Optionally
+   an **alert sound** (Alerts Manager), a **Telegram** message and an **e-mail**
+   can be triggered – see the "Order fill notifications" section. For exits the
+   **profit/loss**, the **commissions** and the **net result** are part of the
+   message, and a **chart image** can be saved on every exit.
 
 ## Inputs (Study Settings)
 
@@ -137,12 +139,22 @@ The study therefore polls the order fill list on every chart update:
    `sc.GetOrderFillEntry()` into an `s_SCOrderFillData` structure.
 4. That structure provides symbol, side, quantity, fill price and the internal
    order ID, so **no order IDs have to be stored** by the study.
-5. To tell an entry from an exit, the position before and after the fill is
-   reconstructed from `sc.GetTradePosition()` and the signed fill quantity
-   (several fills of one update are walked backwards from the current
-   position). `s_SCOrderFillData::TradePositionQuantity` is deliberately not
-   used for that – it contains the position change of the fill (its signed
-   quantity), not the account position.
+5. All executions of one order that arrive in the same chart update are
+   combined into **one trade event**: total quantity, volume weighted average
+   price and the position before the first and after the last execution. A
+   bracket whose entry or exit is filled in several parts therefore produces
+   **one notification per order** – not one per partial execution.
+6. The position before/after an event is **not** taken from
+   `sc.GetTradePosition()`. That position is maintained by the trade service
+   asynchronously and can still be stale or even wrong when the fill is
+   reported: with a stale position, the exit of a long bracket was reported as
+   a new short entry (`ENTRY | SELL 6 ... | Position 0 -> -1`). The study
+   therefore keeps its **own position ledger** (`sc.GetPersistentDouble()`): it
+   starts with the position the trade service reports when the monitor is
+   initialized and is advanced by the signed quantity of every new fill.
+7. As a safety net the **Trades list** is checked as well: when the order is the
+   exit order of a closed trade, the event is reported as an **exit** even if the
+   position ledger comes to a different result.
 
 `sc.MaintainTradeStatisticsAndTradesData = true` is set in the study defaults,
 which is required so that Sierra Chart maintains the fill list **and the Trades
@@ -150,13 +162,20 @@ list** (used for the profit/loss of an exit) for the study.
 
 ### Message Log
 
-Every new fill is written to the Message Log (`sc.AddMessageToLog`), e.g.:
+Every new **trade event** (all executions of one order) is written to the Message
+Log (`sc.AddMessageToLog`), e.g. an entry that was filled in three parts and an
+exit that was filled in six parts:
 
 ```
-Reward/Risk Bracket Orders: EXIT | SELL 2 MESZ5 @ 6012.25000 | Position 2 -> 0 | P/L: +212.50 | Commission: 7.62 | Net: +204.88 | Order #4711 | 2025-11-30 14:44:21
+Reward/Risk Bracket Orders: ENTRY | BUY 10 M2K-202612-CME-USD @ 2771.02000 (avg. of 3 fills) | Position 0 -> 10 | Order #2765 | 2026-12-03 10:50:19
+Reward/Risk Bracket Orders: EXIT | SELL 10 M2K-202612-CME-USD @ 2780.70000 (avg. of 6 fills) | Position 10 -> 0 | P/L: +484.00 | Commission: 12.40 (est.) | Net: +471.60 | Order #2766 | 2026-12-03 11:06:04
 ```
 
-The event type is derived from the trade position before and after the fill:
+Instead of one message per partial execution there is one message per order, with
+the total quantity and the volume weighted average price. A single execution is
+shown without the fill count and with its exact fill price.
+
+The event type is derived from the position before and after the event:
 
 | Event | Meaning |
 |---|---|
@@ -165,18 +184,24 @@ The event type is derived from the trade position before and after the fill:
 | `PARTIAL EXIT` | position is reduced but not closed |
 | `EXIT` | position is closed (stop or target) |
 | `REVERSE` | position is closed and a new one in the opposite direction is opened |
+| `FILL` | the fill is not part of the tracked symbol, `Position n/a` |
+
+> **Limitation:** the executions are aggregated per order and chart update. If
+> Sierra Chart delivers the executions of one order in several chart updates
+> (for example a limit order that fills in pieces minutes apart), one message per
+> update is sent.
 
 ### Profit/loss and commissions on exits
 
-Every fill that closes or reduces a position (`EXIT`, `PARTIAL EXIT` and the
+Every event that closes or reduces a position (`EXIT`, `PARTIAL EXIT` and the
 closing part of a `REVERSE`) gets a profit/loss block in the message:
 
 ```
-EXIT | SELL 2 MESZ5 @ 6012.25000 | Position 2 -> 0 | P/L: +212.50 | Commission: 7.62 | Net: +204.88 | Order #4711 | ...
+EXIT | SELL 10 M2K-202612-CME-USD @ 2780.70000 (avg. of 6 fills) | Position 10 -> 0 | P/L: +484.00 | Commission: 12.40 (est.) | Net: +471.60 | Order #2766 | ...
 ```
 
 - **P/L** is the realized gross profit/loss of the closed quantity. The study
-  searches the trade that the fill closed in the chart's **Trades list**
+  searches the trade that the event closed in the chart's **Trades list**
   (`sc.GetTradeListSize()` / `sc.GetTradeListEntry()`) – first by the exit
   order ID, then by the close date-time. The gross value is calculated from the
   entry and exit price of that trade with the **tick size** and the **currency
@@ -276,11 +301,14 @@ update that contains new fills. The message is written to
 ### Telegram
 
 Set **Send Telegram Notifications = Yes**, enter the bot token and the chat ID.
-A message like this is sent for each detected fill:
+One message per trade event is sent, e.g.:
 
 ```
-[RR Bracket] EXIT | SELL 2 MESZ5 @ 6012.25000 | Position 2 -> 0 | P/L: +212.50 | Commission: 7.62 | Net: +204.88 | Order #4711 | ...
+[RR Bracket] EXIT | SELL 10 M2K-202612-CME-USD @ 2780.70000 (avg. of 6 fills) | Position 10 -> 0 | P/L: +484.00 | Commission: 12.40 (est.) | Net: +471.60 | Order #2766 | 2026-12-03 11:06:04
 ```
+
+If one chart update contains several events (for example an exit and a new
+entry), they are sent as one message with one line per event.
 
 1. **Create a bot:** In Telegram, create a new bot with **@BotFather**.
    BotFather returns a **token** (e.g. `123456789:AAE...`). Enter it in the
@@ -321,23 +349,33 @@ the e-mail settings in Sierra Chart
   after a chart reload with a delay. Only fills that are newer than the last
   processed fill are reported, so a reload does not produce duplicate messages.
 - **Partial fills** change `sc.GetOrderFillArraySize()` on every partial
-  execution. Enable **Notify on Partial Fill** if partial executions should
-  raise an alert as well.
-- **Position data:** the entry/exit classification uses the trade position of
-  the chart (`sc.GetTradePosition()`). If Sierra Chart provides no position
-  data (rare), the fill is reported as plain `FILL` with `Position n/a` and is
-  always notified.
+  execution. Partial executions that arrive in the same chart update are
+  aggregated, so they do not produce extra messages. **Notify on Partial Fill**
+  is only relevant for a position that is reduced but not closed
+  (`PARTIAL EXIT`) and for executions of one order that arrive in different
+  chart updates.
+- **Position ledger instead of position data:** the entry/exit classification
+  uses the study's own position ledger, which is advanced by the fills
+  themselves (see above). This is deliberate: `sc.GetTradePosition()` is updated
+  asynchronously by the trade service and was observed to be wrong at the moment
+  the exit fills were reported, which turned an exit into a new short entry.
+  The ledger is initialized from `sc.GetTradePosition()` when the study starts
+  and is corrected by the Trades list safety net described above.
+- **Fills of another symbol** of the same trade account (for example a manual
+  trade in a second market) are still reported, but as plain `FILL` with
+  `Position n/a`, because the ledger only covers the traded symbol.
 - **Replay:** during a Bar Replay the replay clock is used as the time base, so
   simulated replay fills are reported as well.
 - **All fills of the chart's trade account are reported**, including manual
   trades made in the Trade Window, because the study no longer filters by order
   ID. The fill's own symbol is included in the message.
 - Fills are shown in the Message Log even when alert, Telegram and e-mail are
-  disabled or filtered out by the "Notify on …" inputs.
+  disabled or filtered out by the "Notify on …" inputs. The Message Log always
+  receives one line per trade event, independent of the notification settings.
 - Works in **simulation and live** (as long as auto trading is enabled).
 - The message texts are deliberately kept ASCII so that the source encoding
   stays safe during remote builds.
-- **Profit/loss, commission and net** are only appended for fills that close or
+- **Profit/loss, commission and net** are only appended for events that close or
   reduce a position, never for entries and adds.
 - The **chart image** is saved with the chart as it is currently displayed
   (time range, studies, drawings), not with a historical state at the time of
@@ -361,6 +399,23 @@ the e-mail settings in Sierra Chart
 - For the direction, it is checked whether the drawing is consistent
   (buy: Stop < Entry < Target, sell: Target < Entry < Stop). On inconsistency,
   no order is sent.
+
+## Behaviour changes in this version
+
+- **One message per order instead of one per partial execution.** All executions
+  of an order that arrive in the same chart update are summarized (total
+  quantity, average price). The message text therefore differs from the earlier
+  version: `BUY 10 ... @ 2771.02000 (avg. of 3 fills)` instead of three lines
+  with `BUY 2`, `BUY 4` and `BUY 4`.
+- **The exit is recognized reliably.** The entry/exit classification no longer
+  depends on `sc.GetTradePosition()`, which could still be stale or wrong when
+  the exit fills were reported (an exit was then labelled `ENTRY` with a
+  position like `0 -> -1`). The study now keeps its own position ledger and
+  additionally checks the Trades list.
+- **Two persistent values were added** (the tracked position and the symbol it
+  belongs to). They are created automatically; after replacing the DLL the
+  ledger starts at the position that the trade service reports, so an open
+  position is adopted correctly.
 
 ## Compatibility
 

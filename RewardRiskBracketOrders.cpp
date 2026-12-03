@@ -48,12 +48,23 @@
 //   quantity, fill price and the internal order ID. That is why the study does
 //   not need to remember any order IDs.
 //
-//   To tell an entry from an exit, the trade position before and after each
-//   fill is reconstructed from sc.GetTradePosition() and the signed fill
-//   quantities (the fills of one update are walked backwards from the current
-//   position). s_SCOrderFillData::TradePositionQuantity is not used for this:
-//   it contains the position change of the fill (its signed quantity), not the
-//   account position.
+//   All executions of the same order are combined into ONE trade event (total
+//   quantity, average fill price, position before the first and after the last
+//   execution), so a bracket that is filled in several parts produces one
+//   notification instead of one per partial execution.
+//
+//   The position before/after a fill is NOT taken from sc.GetTradePosition():
+//   that position is maintained by the trade service asynchronously and can
+//   still be stale when the fill is reported. A stale position turned the exit
+//   of a long bracket into a new short entry (reported as "ENTRY" with
+//   "Position 0 -> -1"). The study therefore keeps its own position ledger: it
+//   starts with the position that the trade service reports when the monitor is
+//   initialized and is advanced by the signed quantity of every new fill (see
+//   ResetPositionLedger()).
+//
+//   As a safety net the Trades list is consulted as well: when an order is the
+//   exit order of a closed trade, the fill is reported as an exit even if the
+//   reconstructed position says otherwise.
 //
 //   sc.MaintainTradeStatisticsAndTradesData = 1 (see sc.SetDefaults) is
 //   required so that Sierra Chart maintains the order fill list and the
@@ -104,6 +115,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 #include <vector>
 
@@ -126,9 +138,11 @@ SCDLLName("RewardRisk Bracket Orders")
 //   2 = date-time of the pending chart image capture (0 = none)
 //   3 = date-time of the pending chart image verification (0 = none)
 //   4 = system time (Unix seconds) of the chart image request
+//   5 = position tracked by the study's own position ledger
 //
 // SCStrings:
 //   1 = path of the chart image that is waiting for the verification
+//   2 = symbol the position ledger tracks
 // ----------------------------------------------------------------------------
 enum PersistentIntKey
 {
@@ -146,7 +160,9 @@ const int PERSISTENT_LAST_FILL_DATETIME       = 1;   // sc.GetPersistentDouble()
 const int PERSISTENT_IMAGE_CAPTURE_DATETIME   = 2;   // sc.GetPersistentDouble()
 const int PERSISTENT_IMAGE_VERIFY_DATETIME    = 3;   // sc.GetPersistentDouble()
 const int PERSISTENT_IMAGE_REQUEST_EPOCH      = 4;   // sc.GetPersistentDouble()
+const int PERSISTENT_TRACKED_POSITION         = 5;   // sc.GetPersistentDouble()
 const int PERSISTENT_IMAGE_PATH               = 1;   // sc.GetPersistentSCString()
+const int PERSISTENT_LEDGER_SYMBOL            = 2;   // sc.GetPersistentSCString()
 
 // Action of a context menu entry.
 enum BracketAction
@@ -409,14 +425,14 @@ static void GetTradeSymbolSettings(SCStudyInterfaceRef sc, SCString& TradeSymbol
 }
 
 // ----------------------------------------------------------------------------
-// Classification of an order fill.
+// Classification of a trade event.
 //
-// The position before/after every fill is reconstructed from the current trade
-// position (sc.GetTradePosition()) and the signed fill quantities:
+// The position before and after the event comes from the study's position
+// ledger (see ResetPositionLedger()), which is advanced by the signed fill
+// quantities:
 //
-//   PositionAfter(newest fill) = current trade position
-//   PositionBefore(fill)       = PositionAfter(fill) - signed quantity
-//   PositionAfter(previous)    = PositionBefore(fill)
+//   PositionBefore(event) = tracked position before the first execution
+//   PositionAfter(event)  = tracked position after the last execution
 //
 // This is enough to tell an entry (position opened or increased) from an exit
 // (position reduced or closed) without storing any order IDs.
@@ -574,6 +590,101 @@ struct s_ExitPnL
 };
 
 // ----------------------------------------------------------------------------
+// One trade event: all executions of the same order, combined.
+//
+// A bracket order that is filled in several parts (partial fills) produces one
+// event, with the total quantity, the average fill price and the position
+// before the first and after the last execution. That event - not the single
+// execution - is what is reported in the Message Log, the alert, the Telegram
+// message and the e-mail.
+// ----------------------------------------------------------------------------
+struct s_FillEvent
+{
+    uint64_t          OrderID;
+    SCString          Symbol;
+    BuySellEnum       BuySell;
+    double            Quantity;         // total executed quantity
+    double            QuantityPrice;    // sum(quantity * price), for the average price
+    double            LastFillDateTime;  // date-time of the newest execution
+    int               FillCount;        // number of executions of this order
+
+    double            PositionBefore;   // tracked position before the first execution
+    double            PositionAfter;    // tracked position after the last execution
+    bool              PositionKnown;    // false = the ledger does not cover the fill
+
+    s_FillDescription Description;
+
+    s_ExitPnL         PnL;
+    bool              PnLValid;
+
+    s_FillEvent()
+        : OrderID(0)
+        , BuySell(BSE_UNDEFINED)
+        , Quantity(0.0)
+        , QuantityPrice(0.0)
+        , LastFillDateTime(0.0)
+        , FillCount(0)
+        , PositionBefore(0.0)
+        , PositionAfter(0.0)
+        , PositionKnown(true)
+        , PnLValid(false)
+    {
+    }
+
+    // Volume weighted average price of all executions of the event.
+    double AveragePrice() const
+    {
+        return (Quantity > 0.0) ? (QuantityPrice / Quantity) : 0.0;
+    }
+};
+
+// ----------------------------------------------------------------------------
+// Position ledger.
+//
+// The entry/exit classification must not depend on sc.GetTradePosition(): the
+// trade position is maintained by the trade service asynchronously, so at the
+// moment a fill is reported it can still be the old position or even a wrong
+// one. With three entry fills and six exit fills of one bracket, a position
+// that was not updated (or was wrong) turned the exit into a new short entry -
+// the fills were reported as "ENTRY" with "Position 0 -> -1".
+//
+// The study therefore keeps its own position:
+//   - it starts with the position the trade service reports when the monitor is
+//     initialized (PERSISTENT_LEDGER_SYMBOL = the traded symbol), and
+//   - it is advanced by the signed quantity of every new fill.
+// Entry, add, partial exit, exit and reverse are then derived from the fills
+// themselves and are always consistent with the reported quantities.
+//
+// Only fills of the traded symbol are applied to the ledger. Fills of another
+// symbol of the same trade account are still reported, but without a position
+// ("Position n/a"), because the ledger does not cover them.
+// ----------------------------------------------------------------------------
+static void ResetPositionLedger(SCStudyInterfaceRef sc)
+{
+    double&   TrackedPosition = sc.GetPersistentDouble(PERSISTENT_TRACKED_POSITION);
+    SCString& LedgerSymbol    = sc.GetPersistentSCString(PERSISTENT_LEDGER_SYMBOL);
+
+    s_SCPositionData PositionData;
+    if (sc.GetTradePosition(PositionData) > 0)
+        TrackedPosition = (double)PositionData.PositionQuantity;
+    else
+        TrackedPosition = 0.0;
+
+    LedgerSymbol = sc.GetRealTimeSymbol();
+}
+
+// ----------------------------------------------------------------------------
+// True when the fill belongs to the symbol the position ledger tracks.
+// ----------------------------------------------------------------------------
+static bool IsLedgerSymbol(const s_SCOrderFillData& Fill, const SCString& LedgerSymbol)
+{
+    if (LedgerSymbol.GetLength() == 0 || Fill.Symbol.GetLength() == 0)
+        return true;   // nothing to compare with -> assume the traded symbol
+
+    return (strcmp(Fill.Symbol.GetChars(), LedgerSymbol.GetChars()) == 0);
+}
+
+// ----------------------------------------------------------------------------
 // Converts a price move into the currency value for the given quantity.
 // ----------------------------------------------------------------------------
 static double CurrencyValueForPriceMove(double PriceMove, double TickSize,
@@ -587,12 +698,12 @@ static double CurrencyValueForPriceMove(double PriceMove, double TickSize,
 
 // ----------------------------------------------------------------------------
 // Returns the trade from the chart's Trades list which was closed by the given
-// fill. The exit order ID is the most reliable link; if it does not match, the
-// trade with the same close date-time is used.
+// order. The exit order ID is the most reliable link; if it does not match and
+// MatchByDateTime is set, the trade with the same close date-time is used.
 // ----------------------------------------------------------------------------
-static bool GetClosedTradeForFill(SCStudyInterfaceRef sc,
-                                  const s_SCOrderFillData& Fill,
-                                  s_ACSTrade& TradeOut)
+static bool GetClosedTradeForOrder(SCStudyInterfaceRef sc, uint64_t ExitOrderID,
+                                   double CloseDateTimeHint, bool MatchByDateTime,
+                                   s_ACSTrade& TradeOut)
 {
     const int TradeCount = sc.GetTradeListSize();
     if (TradeCount <= 0)
@@ -604,7 +715,6 @@ static bool GetClosedTradeForFill(SCStudyInterfaceRef sc,
     const int FirstIndex = (TradeCount > SearchLimit) ? (TradeCount - SearchLimit) : 0;
 
     // 1) Same exit order -> unambiguous.
-    const uint64_t ExitOrderID = (uint64_t)Fill.InternalOrderID;
     if (ExitOrderID != 0)
     {
         for (int TradeIndex = TradeCount - 1; TradeIndex >= FirstIndex; --TradeIndex)
@@ -621,8 +731,10 @@ static bool GetClosedTradeForFill(SCStudyInterfaceRef sc,
         }
     }
 
+    if (!MatchByDateTime || CloseDateTimeHint <= 0.0)
+        return false;
+
     // 2) Same close date-time (with a few seconds of tolerance).
-    const double FillDateTime = Fill.FillDateTime.GetAsDouble();
     const double Tolerance = 5.0 / 86400.0;   // SCDateTime is in days
 
     for (int TradeIndex = TradeCount - 1; TradeIndex >= FirstIndex; --TradeIndex)
@@ -632,7 +744,7 @@ static bool GetClosedTradeForFill(SCStudyInterfaceRef sc,
             continue;
 
         const double CloseDateTime = Trade.CloseDateTime.GetAsDouble();
-        if (CloseDateTime > 0.0 && fabs(CloseDateTime - FillDateTime) <= Tolerance)
+        if (CloseDateTime > 0.0 && fabs(CloseDateTime - CloseDateTimeHint) <= Tolerance)
         {
             TradeOut = Trade;
             return true;
@@ -643,41 +755,55 @@ static bool GetClosedTradeForFill(SCStudyInterfaceRef sc,
 }
 
 // ----------------------------------------------------------------------------
-// Determines profit/loss and commissions for an exit fill.
+// True when the given order is the exit order of a trade in the Trades list,
+// i.e. the order definitely closed (part of) a position.
+//
+// This is the safety net for the classification: it does not depend on the
+// trade position or on the position ledger.
+// ----------------------------------------------------------------------------
+static bool IsExitOrderOfClosedTrade(SCStudyInterfaceRef sc, uint64_t OrderID)
+{
+    s_ACSTrade Trade;
+    return GetClosedTradeForOrder(sc, OrderID, 0.0, false, Trade);
+}
+
+// ----------------------------------------------------------------------------
+// Determines profit/loss and commissions for an exit event.
 // PositionData may be NULL when the position could not be determined.
 // ----------------------------------------------------------------------------
 static s_ExitPnL GetExitPnL(SCStudyInterfaceRef sc,
-                            const s_SCOrderFillData& Fill,
-                            const s_FillDescription& Description,
+                            const s_FillEvent& Event,
                             const s_SCPositionData* PositionData)
 {
     s_ExitPnL PnL;
 
-    if (!Description.PositionKnown
-        || (!Description.IsExit && !Description.IsPartial))
-    {
-        return PnL;
-    }
+    const s_FillDescription& Description = Event.Description;
 
-    // Closed quantity of this fill.
-    if (Description.IsExit && !Description.IsPartial)
+    if (!(Description.IsExit || Description.IsPartial))
+        return PnL;
+
+    // Closed quantity of this event.
+    if (Description.PositionKnown)
     {
-        // EXIT or REVERSE: the whole position before the fill is closed.
-        PnL.ClosedQuantity = fabs(Description.PositionBefore);
-    }
-    else
-    {
-        // PARTIAL EXIT.
-        PnL.ClosedQuantity = fabs(Description.PositionBefore) - fabs(Description.PositionAfter);
+        if (Description.IsPartial)
+        {
+            // PARTIAL EXIT: only the difference was closed.
+            PnL.ClosedQuantity = fabs(Description.PositionBefore) - fabs(Description.PositionAfter);
+        }
+        else
+        {
+            // EXIT or REVERSE: the whole position before the event is closed.
+            PnL.ClosedQuantity = fabs(Description.PositionBefore);
+        }
     }
 
     if (PnL.ClosedQuantity <= 0.0)
-        PnL.ClosedQuantity = (double)Fill.Quantity;
+        PnL.ClosedQuantity = Event.Quantity;
 
     // Tick size and currency value per tick of the filled symbol
     // (cross-trading: the fill carries the actually traded symbol).
-    double TickSize = sc.GetSymbolDataValue(SYMBOL_DATA_TICK_SIZE, Fill.Symbol);
-    double CurrencyValuePerTick = sc.GetSymbolDataValue(SYMBOL_DATA_CURRENCY_VALUE_PER_TICK, Fill.Symbol);
+    double TickSize = sc.GetSymbolDataValue(SYMBOL_DATA_TICK_SIZE, Event.Symbol);
+    double CurrencyValuePerTick = sc.GetSymbolDataValue(SYMBOL_DATA_CURRENCY_VALUE_PER_TICK, Event.Symbol);
 
     if (TickSize <= 0.0)
         TickSize = sc.TickSize;
@@ -686,10 +812,10 @@ static s_ExitPnL GetExitPnL(SCStudyInterfaceRef sc,
 
     // 1) The trade from the Trades list.
     s_ACSTrade Trade;
-    if (GetClosedTradeForFill(sc, Fill, Trade))
+    if (GetClosedTradeForOrder(sc, Event.OrderID, Event.LastFillDateTime, true, Trade))
     {
         // The entry/exit prices of the trade row are combined with the quantity
-        // that this fill actually closed, so a partial exit reports only the
+        // that this event actually closed, so a partial exit reports only the
         // profit/loss of the closed part.
         if (Trade.EntryPrice > 0.0 && Trade.ExitPrice > 0.0 && PnL.ClosedQuantity > 0.0)
         {
@@ -719,7 +845,7 @@ static s_ExitPnL GetExitPnL(SCStudyInterfaceRef sc,
     }
 
     // 2) Fallback: profit/loss of the last completed trade from the position
-    //    data. This is only valid when the fill closed the whole position.
+    //    data. This is only valid when the event closed the whole position.
     if (!PnL.Available && PositionData != NULL
         && Description.IsExit && !Description.IsPartial
         && PositionData->LastTradeProfitLoss != 0.0)
@@ -780,42 +906,46 @@ static SCString BuildExitPnLText(const s_ExitPnL& PnL)
 }
 
 // ----------------------------------------------------------------------------
-// Builds the text for one order fill, e.g.:
+// Builds the text for one trade event (all executions of one order), e.g.:
 //
-//   EXIT | BUY 3 MESZ5 @ 7415.00000 | Position -3 -> 0 | P/L: +212.50 | ... |
-//   Order #2730 | 2025-11-30 14:44:21
+//   EXIT | SELL 10 M2K-202612-CME-USD @ 2780.70000 (avg. of 6 fills) |
+//   Position 10 -> 0 | P/L: +484.00 | Commission: 12.40 (est.) | Net: +471.60 |
+//   Order #2766 | 2026-12-03 11:06:04
 //
-// ExitPnL may be NULL (entries, adds and fills without P/L information).
+// A single execution is shown with its exact price and without the fill count.
 // ----------------------------------------------------------------------------
-static SCString BuildFillText(SCStudyInterfaceRef sc,
-                              const s_SCOrderFillData& Fill,
-                              const s_FillDescription& Description,
-                              const s_ExitPnL* ExitPnL)
+static SCString BuildEventText(SCStudyInterfaceRef sc, const s_FillEvent& Event)
 {
     SCString Position;
-    if (Description.PositionKnown)
+    if (Event.Description.PositionKnown)
         Position.Format("%d -> %d",
-                        (int)Description.PositionBefore,
-                        (int)Description.PositionAfter);
+                        (int)Event.Description.PositionBefore,
+                        (int)Event.Description.PositionAfter);
     else
         Position = "n/a";
 
+    SCString Price;
+    if (Event.FillCount > 1)
+        Price.Format("@ %.5f (avg. of %d fills)", Event.AveragePrice(), Event.FillCount);
+    else
+        Price.Format("@ %.5f", Event.AveragePrice());
+
     SCString FillDateTime;
-    FillDateTime = sc.DateTimeToString(Fill.FillDateTime.GetAsDouble(),
-                                      FLAG_DT_COMPLETE_DATETIME);
+    FillDateTime = sc.DateTimeToString(Event.LastFillDateTime,
+                                       FLAG_DT_COMPLETE_DATETIME);
 
     SCString Text;
-    Text.Format("%s | %s %s %s @ %.5f | Position %s",
-                Description.Kind,
-                BuySellText(Fill.BuySell),
-                QuantityToText((double)Fill.Quantity).GetChars(),
-                Fill.Symbol.GetChars(),
-                Fill.FillPrice,
+    Text.Format("%s | %s %s %s %s | Position %s",
+                Event.Description.Kind,
+                BuySellText(Event.BuySell),
+                QuantityToText(Event.Quantity).GetChars(),
+                Event.Symbol.GetChars(),
+                Price.GetChars(),
                 Position.GetChars());
 
-    if (ExitPnL != NULL)
+    if (Event.PnLValid)
     {
-        SCString ExitPnLText = BuildExitPnLText(*ExitPnL);
+        SCString ExitPnLText = BuildExitPnLText(Event.PnL);
         if (ExitPnLText.GetLength() > 0)
         {
             Text += " | ";
@@ -825,7 +955,7 @@ static SCString BuildFillText(SCStudyInterfaceRef sc,
 
     SCString OrderText;
     OrderText.Format(" | Order #%u | %s",
-                     (unsigned int)Fill.InternalOrderID,
+                     (unsigned int)Event.OrderID,
                      FillDateTime.GetChars());
     Text += OrderText;
 
@@ -1283,12 +1413,16 @@ static void SyncFillMonitor(SCStudyInterfaceRef sc, int FillCount, bool UseSyste
 // Called once per update (on the last bar):
 //   1. Compare sc.GetOrderFillArraySize() with the last processed count.
 //   2. Read every new entry with sc.GetOrderFillEntry().
-//   3. Reconstruct the position before/after each fill.
-//   4. Report it via Message Log, alert, Telegram and/or e-mail.
+//   3. Combine the executions of one order into a trade event and advance the
+//      position ledger.
+//   4. Classify every event and report it via Message Log, alert, Telegram
+//      and/or e-mail.
 //
 // Persistent variables:
 //   PERSISTENT_LAST_FILL_COUNT    - number of fills already processed
 //   PERSISTENT_LAST_FILL_DATETIME - date-time of the newest processed fill
+//   PERSISTENT_TRACKED_POSITION   - position tracked by the ledger
+//   PERSISTENT_LEDGER_SYMBOL      - symbol the ledger refers to
 // ----------------------------------------------------------------------------
 static void ProcessOrderFills(SCStudyInterfaceRef sc,
                               const s_FillNotificationSettings& Settings)
@@ -1299,16 +1433,19 @@ static void ProcessOrderFills(SCStudyInterfaceRef sc,
 
     const int FillCount = sc.GetOrderFillArraySize();
 
-    // First call for this study instance: adopt the existing fills silently.
+    // First call for this study instance: adopt the existing fills silently and
+    // start the position ledger at the position of the trade service.
     if (!MonitorReady)
     {
         MonitorReady = 1;
+        ResetPositionLedger(sc);
         SyncFillMonitor(sc, FillCount, true);
         return;
     }
 
     // Full recalculation (chart opened, study settings changed, ...): adopt
-    // the fills silently instead of alarming for historical executions.
+    // the fills silently instead of alarming for historical executions. The
+    // ledger is not reset here, it is advanced by new fills only.
     if (sc.IsFullRecalculation)
     {
         SyncFillMonitor(sc, FillCount, false);
@@ -1319,6 +1456,7 @@ static void ProcessOrderFills(SCStudyInterfaceRef sc,
     if (LastFillCount > FillCount)
     {
         LastFillCount = FillCount;
+        ResetPositionLedger(sc);
         return;
     }
 
@@ -1343,52 +1481,15 @@ static void ProcessOrderFills(SCStudyInterfaceRef sc,
 
     const int NewFillCount = (int)NewFills.size();
 
-    // 2) Reconstruct the position before/after every fill.
-    //    The current trade position is authoritative; the fills are walked
-    //    backwards from it:
-    //      PositionAfter(last fill)  = current trade position
-    //      PositionBefore(fill)      = PositionAfter(fill) - signed quantity
-    //      PositionAfter(previous)   = PositionBefore(fill)
-    //    This is only possible when the batch reaches the newest fill.
-    std::vector<double> PositionBefore(NewFillCount, 0.0);
-    std::vector<double> PositionAfter(NewFillCount, 0.0);
-    bool PositionsKnown = false;
+    // 2) Combine the new fills into trade events (one per order) and advance
+    //    the position ledger. Every event collects the total quantity, the
+    //    average price and the position before its first and after its last
+    //    execution, so several partial executions of one order produce ONE
+    //    message.
+    double&        TrackedPosition = sc.GetPersistentDouble(PERSISTENT_TRACKED_POSITION);
+    const SCString LedgerSymbol    = sc.GetPersistentSCString(PERSISTENT_LEDGER_SYMBOL);
 
-    // The position as it is *after* all fills of this update. It is used for
-    // the profit/loss fallback via LastTradeProfitLoss.
-    s_SCPositionData PositionData;
-    bool PositionDataValid = false;
-
-    if (LastFillCount == FillCount)
-    {
-        if (sc.GetTradePosition(PositionData) > 0)
-        {
-            PositionDataValid = true;
-
-            PositionsKnown = true;
-            double RunningPosition = (double)PositionData.PositionQuantity;
-
-            for (int FillIndex = NewFillCount - 1; FillIndex >= 0; --FillIndex)
-            {
-                double SignedQuantity = 0.0;
-                if (!GetSignedFillQuantity(NewFills[FillIndex], SignedQuantity))
-                {
-                    PositionsKnown = false;
-                    break;
-                }
-
-                PositionAfter[FillIndex]  = RunningPosition;
-                PositionBefore[FillIndex] = RunningPosition - SignedQuantity;
-                RunningPosition = PositionBefore[FillIndex];
-            }
-        }
-    }
-
-    // 3) Report the new fills (chronological order).
-    SCString NotifyText;      // text for Telegram / e-mail
-    SCString FirstFillText;
-    int NotifyCount = 0;
-    bool ExitFillDetected = false;
+    std::vector<s_FillEvent> Events;
 
     for (int FillIndex = 0; FillIndex < NewFillCount; ++FillIndex)
     {
@@ -1398,49 +1499,123 @@ static void ProcessOrderFills(SCStudyInterfaceRef sc,
 
         // Fills that are not newer than the last processed fill are history
         // that Sierra Chart has loaded asynchronously (e.g. after a chart
-        // reload). They must not be reported a second time.
+        // reload). They must not be reported a second time and must not be
+        // applied to the ledger, which already contains them.
         if (FillDateTime <= LastFillDateTime)
             continue;
 
         LastFillDateTime = FillDateTime;
 
-        const s_FillDescription Description = PositionsKnown
-            ? DescribeFill(PositionBefore[FillIndex], PositionAfter[FillIndex])
+        // The event of this order, if it already executed in this update.
+        int EventIndex = -1;
+        for (size_t KnownIndex = 0; KnownIndex < Events.size(); ++KnownIndex)
+        {
+            if (Events[KnownIndex].OrderID == (uint64_t)Fill.InternalOrderID)
+            {
+                EventIndex = (int)KnownIndex;
+                break;
+            }
+        }
+
+        if (EventIndex < 0)
+        {
+            Events.push_back(s_FillEvent());
+            EventIndex = (int)Events.size() - 1;
+
+            s_FillEvent& NewEvent = Events[EventIndex];
+            NewEvent.OrderID        = (uint64_t)Fill.InternalOrderID;
+            NewEvent.Symbol         = Fill.Symbol;
+            NewEvent.BuySell        = Fill.BuySell;
+            NewEvent.PositionBefore = TrackedPosition;
+        }
+
+        s_FillEvent& Event = Events[EventIndex];
+
+        double SignedQuantity = 0.0;
+        const bool SignedKnown = GetSignedFillQuantity(Fill, SignedQuantity);
+
+        // Only fills of the tracked symbol advance the ledger. Fills of another
+        // symbol of the same trade account are reported without a position.
+        if (SignedKnown && IsLedgerSymbol(Fill, LedgerSymbol))
+            TrackedPosition += SignedQuantity;
+        else
+            Event.PositionKnown = false;
+
+        Event.Quantity        += (double)Fill.Quantity;
+        Event.QuantityPrice   += (double)Fill.Quantity * Fill.FillPrice;
+        Event.LastFillDateTime = FillDateTime;
+        Event.Symbol           = Fill.Symbol;
+        Event.FillCount       += 1;
+        Event.PositionAfter    = TrackedPosition;
+    }
+
+    if (Events.empty())
+        return;
+
+    const int EventCount = (int)Events.size();
+
+    // 3) Classify the events and report them (chronological order).
+    //
+    //    The trade position is only used for the profit/loss fallback
+    //    (LastTradeProfitLoss) and only when this update contains a single
+    //    event, otherwise the value would be reported for several events.
+    s_SCPositionData PositionData;
+    const bool PositionDataValid = (sc.GetTradePosition(PositionData) > 0);
+
+    SCString NotifyText;      // text for Telegram / e-mail
+    SCString FirstEventText;
+    int  NotifyCount = 0;
+    bool ExitFillDetected = false;
+
+    for (int EventIndex = 0; EventIndex < EventCount; ++EventIndex)
+    {
+        s_FillEvent& Event = Events[EventIndex];
+
+        Event.Description = Event.PositionKnown
+            ? DescribeFill(Event.PositionBefore, Event.PositionAfter)
             : s_FillDescription();
 
-        // Profit/loss and commissions for an exit fill. The message log
-        // entry for the exit contains them as well.
-        s_ExitPnL ExitPnL;
-        const s_ExitPnL* pExitPnL = NULL;
+        // Safety net: when the Trades list knows the order as the exit order of
+        // a closed trade, the event closed a position - even if the position
+        // ledger comes to a different result. No position is shown in that
+        // case, because the tracked position does not match the trade.
+        if (Event.Description.IsEntry && !Event.Description.IsExit
+            && IsExitOrderOfClosedTrade(sc, Event.OrderID))
+        {
+            Event.Description.Kind          = "EXIT";
+            Event.Description.IsEntry       = false;
+            Event.Description.IsExit        = true;
+            Event.Description.IsPartial     = false;
+            Event.Description.PositionKnown = false;
+        }
 
-        if (Description.IsExit || Description.IsPartial)
+        // Profit/loss and commissions for an exit event. The Message Log
+        // entry for the exit contains them as well.
+        if (Event.Description.IsExit || Event.Description.IsPartial)
         {
             ExitFillDetected = true;
 
-            // PositionData::LastTradeProfitLoss is only used when this update
-            // contains a single fill, otherwise the value would be reported
-            // for several fills of the same update.
-            ExitPnL = GetExitPnL(sc, Fill, Description,
-                                 (PositionDataValid && NewFillCount == 1) ? &PositionData : NULL);
-            pExitPnL = &ExitPnL;
+            Event.PnL = GetExitPnL(sc, Event,
+                                   (PositionDataValid && EventCount == 1) ? &PositionData : NULL);
+            Event.PnLValid = true;
         }
 
-        const SCString FillText = BuildFillText(sc, Fill, Description, pExitPnL);
+        const SCString EventText = BuildEventText(sc, Event);
 
-        // The Message Log always receives every new fill.
+        // The Message Log always receives every new trade event.
         SCString LogText;
-        LogText.Format("Reward/Risk Bracket Orders: %s", FillText.GetChars());
+        LogText.Format("Reward/Risk Bracket Orders: %s", EventText.GetChars());
         AddLogMessage(sc, LogText, 0);
 
-        if (!ShouldNotify(Description, Settings))
+        if (!ShouldNotify(Event.Description, Settings))
             continue;
 
         if (NotifyCount == 0)
-            FirstFillText = FillText;
+            FirstEventText = EventText;
         else
             NotifyText += "\n";
 
-        NotifyText += FillText;
+        NotifyText += EventText;
         ++NotifyCount;
     }
 
@@ -1454,14 +1629,16 @@ static void ProcessOrderFills(SCStudyInterfaceRef sc,
         return;
 
     // sc.SetAlert() generates at most one alert per study call, therefore all
-    // fills of this update are combined into a single message.
+    // events of this update are combined into a single alert text.
     if (Settings.AlertNumber > 0)
     {
         SCString AlertText;
-        AlertText.Format("[RR Bracket] %d fill(s): %s%s",
-                         NotifyCount,
-                         FirstFillText.GetChars(),
-                         (NotifyCount > 1) ? " (+ more)" : "");
+        if (NotifyCount > 1)
+            AlertText.Format("[RR Bracket] %s (+ %d more)",
+                             FirstEventText.GetChars(), NotifyCount - 1);
+        else
+            AlertText.Format("[RR Bracket] %s", FirstEventText.GetChars());
+
         sc.SetAlert(Settings.AlertNumber, sc.Index, AlertText);
     }
 
@@ -1470,11 +1647,7 @@ static void ProcessOrderFills(SCStudyInterfaceRef sc,
         && Settings.TelegramChatID != NULL && Settings.TelegramChatID[0] != '\0')
     {
         SCString TelegramText;
-        if (NotifyCount > 1)
-            TelegramText.Format("[RR Bracket] %d order fills\n%s",
-                                NotifyCount, NotifyText.GetChars());
-        else
-            TelegramText.Format("[RR Bracket] %s", NotifyText.GetChars());
+        TelegramText.Format("[RR Bracket] %s", NotifyText.GetChars());
 
         SendTelegramMessage(sc, Settings.TelegramBotToken,
                             Settings.TelegramChatID, TelegramText);
@@ -1484,8 +1657,7 @@ static void ProcessOrderFills(SCStudyInterfaceRef sc,
         && Settings.EmailAddress != NULL && Settings.EmailAddress[0] != '\0')
     {
         SCString EmailText;
-        EmailText.Format("[RR Bracket] %d order fill(s)\n%s",
-                         NotifyCount, NotifyText.GetChars());
+        EmailText.Format("[RR Bracket] Order fill\n%s", NotifyText.GetChars());
         SendEmailNotification(sc, Settings.EmailAddress, EmailText);
     }
 }
