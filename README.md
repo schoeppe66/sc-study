@@ -2,7 +2,7 @@
 
 A custom Sierra Chart study that reads the trading parameters from the
 **Reward/Risk tool** (chart drawing) and, via the context menu, places a
-risk-weighted **bracket order** (Entry + Stop Loss + Target).
+risk-weighted **bracket order** (Entry + Stop Loss + up to four Targets).
 
 ## What the study does
 
@@ -15,12 +15,24 @@ risk-weighted **bracket order** (Entry + Stop Loss + Target).
    | Third Anchor  | Target    | `ThirdValue`    |
 
 2. **Context menu entries**
-   As long as an (enabled) Reward/Risk tool is present on the chart, four new
-   entries appear in the chart context menu on right-click:
+   As long as an (enabled) Reward/Risk tool is present on the chart, the chart
+   context menu on right-click contains one entry per order type:
    - **RR Auto Size: Buy Limit Bracket**
    - **RR Auto Size: Buy Stop Limit Bracket**
    - **RR Auto Size: Sell Limit Bracket**
    - **RR Auto Size: Sell Stop Limit Bracket**
+
+   These entries place a bracket with **one target** (the Reward/Risk target).
+
+   If the **Additional Targets** input contains values, further entries are
+   shown for the supported target counts, for example:
+   - **RR Auto Size: Buy Limit Bracket - 2 Targets**
+   - **RR Auto Size: Buy Limit Bracket - 3 Targets**
+   - **RR Auto Size: Buy Limit Bracket - 4 Targets**
+
+   Sierra Chart's chart shortcut menu API does not support real submenus, so
+   these are separate entries grouped by their names; the 2/3/4-target entries
+   only appear when the input provides enough percentages.
 
 3. **Position size & order**
    Clicking an entry calculates the position size:
@@ -36,8 +48,24 @@ risk-weighted **bracket order** (Entry + Stop Loss + Target).
    If a **Maximum Position Size** is set, the calculated quantity is capped
    at it.
 
-   The entry order is then sent as a **bracket order** (with an attached
-   stop loss and target).
+   The target prices are taken from the Reward/Risk tool and from the
+   **Additional Targets** input:
+   - The Reward/Risk tool's target is **100 %**.
+   - Each value in the input is a percentage of the Reward/Risk target's
+     distance from the entry. `50,75` adds targets at 50 % and 75 %;
+     `80,120,150` adds 80 %, 120 % and 150 %.
+   - The position size is distributed as evenly as possible across the
+     selected targets. A remainder goes to the nearest targets; for example
+     8 contracts on 3 targets are split **3-3-2** and 5 contracts on 2 targets
+     are split **3-2**.
+
+   The entry order is then sent as a **bracket order** with one common stop
+   and the selected targets.
+
+   After the entry fill, Sierra Chart's global setting **Adjust Attached
+   Orders to Maintain Same Offset on Parent Fill** decides whether the attached
+   orders keep their absolute prices or their offsets relative to the fill;
+   see [Attached order prices after the fill](#attached-order-prices-after-the-fill).
 
 4. **Cross-trading (chart symbol ≠ trade symbol)**
    If a different symbol is configured under **Chart → Chart Settings → Trade
@@ -79,6 +107,127 @@ risk-weighted **bracket order** (Entry + Stop Loss + Target).
 | Save Chart Image on Exit | Yes/No | No | Saves a PNG of the chart window to the **Chart Image Folder** on every exit fill |
 | Chart Image Include Overlays | Yes/No | No | Yes = the image also contains the windows placed above the chart |
 | Chart Image Folder (blank = automatic) | Text | empty | Folder in which the PNG files are searched; empty = `…\Images\` next to the Sierra Chart `Data` folder |
+| Additional Targets (% of RR Target, comma sep., max 3) | Text | empty | Additional targets as percentages of the Reward/Risk target distance, e.g. `50,75` or `80,120,150`; empty = only the Reward/Risk target |
+
+## Multiple targets (up to 4)
+
+The Reward/Risk tool always supplies a target at **100 %**. The
+**Additional Targets** input defines up to three more targets as comma
+separated percentages of the Reward/Risk target's distance from the entry:
+
+| Input | Targets (sorted by distance from entry) | Total |
+|---|---|---|
+| `50,75` | 50 %, 75 %, 100 % | 3 |
+| `80,120,150` | 80 %, 100 %, 120 %, 150 % | 4 |
+| `120` | 100 %, 120 % | 2 |
+
+The price of an additional target is calculated as:
+
+```
+target price = entry ± |RR target − entry| × (percentage / 100)
+```
+
+- Values **below 100 %** are between the entry and the Reward/Risk target;
+  values **above 100 %** are beyond it.
+- The percentages are sorted by distance from the entry. The order in the
+  input therefore does not matter; `80,120,150` and `120,80,150` produce the
+  same levels.
+- `100` is the Reward/Risk target itself and is rejected in the input; the
+  Reward/Risk target is always included automatically.
+- Use a **dot** for decimal values (for example `62.5,125`); the comma is the
+  separator between targets.
+- Additional prices are rounded to the **tick size of the traded symbol**.
+- If two targets would be at the same price, or closer than one tick, the
+  order is **not** sent and the Message Log explains which targets conflict.
+
+### Choosing the number of targets
+
+The existing menu entries place **one** target (the Reward/Risk target). The
+`- 2 Targets`, `- 3 Targets` and `- 4 Targets` entries use the Reward/Risk
+target plus the nearest one, two or three additional percentages:
+
+| Entry | Targets used (example input `80,120,150`) |
+|---|---|
+| `RR Auto Size: Buy Limit Bracket` | 100 % |
+| `RR Auto Size: Buy Limit Bracket - 2 Targets` | 80 %, 100 % |
+| `RR Auto Size: Buy Limit Bracket - 3 Targets` | 80 %, 100 %, 120 % |
+| `RR Auto Size: Buy Limit Bracket - 4 Targets` | 80 %, 100 %, 120 %, 150 % |
+
+The 2/3/4-target entries are only shown when the input provides enough
+values. An input with one value shows the 2-target entry, an input with two
+values shows the 2-target and 3-target entries, and an input with three values
+shows all three variants.
+
+> **Menu limitation:** ACSIL's chart shortcut menu supports only flat entries,
+> not real submenus. The target-count variants are therefore separate entries
+> named `... - 2 Targets`, `... - 3 Targets` and `... - 4 Targets`.
+
+### Position size distribution
+
+The position size is distributed as evenly as possible across the selected
+targets. The remainder goes to the nearest targets:
+
+| Position size | Targets | Distribution |
+|---|---|---|
+| 5 | 2 | **3-2** |
+| 8 | 3 | **3-3-2** |
+| 10 | 4 | **3-3-2-2** |
+| 6 | 4 | **2-2-1-1** |
+| 2 | 4 | **1-1** (only the two nearest targets) |
+
+If the position size is smaller than the number of selected targets, only the
+nearest targets are used and a warning is written to the Message Log. With a
+position size of 1, only the nearest target is used. Because an additional
+target may be below 100 %, that nearest target can be in front of the
+Reward/Risk target; the target prices in the Message Log show exactly which
+levels were used. For example:
+
+```
+Reward/Risk Bracket Orders: Buy Limit | Symbol=... | Quantity=8 | Entry=100.00000 | Stop=98.00000 | Targets=1:80.00% @ 108.00000/3, 2:100.00% @ 110.00000/3, 3:120.00% @ 112.00000/2 | ...
+```
+
+All targets share **one common stop**. Sierra Chart splits the stop into OCO
+groups whose quantities match the target quantities. Every target except the
+last one closes only part of the position and is reported as a
+**`PARTIAL EXIT`**. Enable **Notify on Partial Fill** if you want alerts,
+Telegram messages and e-mails for those intermediate targets.
+
+## Attached order prices after the fill
+
+Sierra Chart does not keep the absolute target and stop prices of an attached
+order as they were submitted. It converts them into offsets relative to the
+parent order price and, with the default setting
+
+**Global Settings → General Trade Settings → General → Adjust Attached Orders
+to Maintain Same Offset on Parent Fill = Yes**
+
+re-applies those offsets to the **actual fill price**. If a limit order fills
+at a better price than its limit, all targets and the stop move by the same
+difference.
+
+Example: the drawing defines Entry 26915.25, Stop 26893.50 and Target
+27078.25. The limit order fills at 26912.50 (2.75 better). Sierra Chart then
+places the targets at 26994.00 / 27075.50 — the offsets of 81.50 and 163.00
+are unchanged, but they now start at the fill price — and moves the stop in
+the same way (26891.25 in the screenshot).
+
+**Set `Adjust Attached Orders to Maintain Same Offset on Parent Fill` to No**
+if the attached orders should stay at the exact Reward/Risk prices. The study
+does not modify the attached orders; this behaviour is controlled only by the
+Sierra Chart setting.
+
+Notes:
+
+- The entry line on the chart and the `+3@...` position line show the
+  **actual fill price**, not the limit price of the entry order. The prices in
+  the Message Log are the prices of the Reward/Risk drawing.
+- With a common stop, Sierra Chart splits the stop into one order per target
+  OCO group (for example 2 + 1 contracts). On the chart all orders at the same
+  price are drawn on one line; the label shows `TQ:<total quantity>` and the
+  quantity of that individual order. The **Trade → Trade Orders** window lists
+  each order separately. The sum always equals the position, so the position
+  is fully covered. When the first target fills, its stop is canceled and the
+  remaining stop keeps protecting the rest.
 
 ## Requirements for real orders
 
@@ -113,6 +262,10 @@ risk-weighted **bracket order** (Entry + Stop Loss + Target).
 5. Add the study: **Analysis → Studies → Add Custom Study →**
    *Reward/Risk Bracket Orders* → **Add**.
 
+> After a DLL rebuild, Sierra Chart may not restore the custom chart shortcut
+> menu entries. If they are missing, remove and re-add the study (or reload
+> the chartbook). This is a Sierra Chart behavior, not a study error.
+
 ## Usage
 
 1. Add the study to the chart.
@@ -122,9 +275,11 @@ risk-weighted **bracket order** (Entry + Stop Loss + Target).
    - **Third** = Target
    - For a **buy**: stop below entry, target above entry.
    - For a **sell**: stop above entry, target below entry.
-3. Right-click the chart → select the desired entry
-   (e.g. **RR Auto Size: Buy Limit Bracket**).
-4. The study reports the calculated quantity and prices in the **Message Log**.
+3. Right-click the chart → select the desired entry and target count
+   (e.g. **RR Auto Size: Buy Limit Bracket - 3 Targets**). The plain entry
+   without a target count places the Reward/Risk target only.
+4. The study reports the calculated quantity, the target prices and the
+   quantities per target in the **Message Log**.
 
 ## Order fill notifications
 
@@ -354,6 +509,11 @@ the e-mail settings in Sierra Chart
   is only relevant for a position that is reduced but not closed
   (`PARTIAL EXIT`) and for executions of one order that arrive in different
   chart updates.
+- **Multiple targets:** every target except the last one closes only part of
+  the position and is therefore reported as a `PARTIAL EXIT`. Enable
+  **Notify on Partial Fill** to receive alerts, Telegram messages and e-mails
+  for these intermediate targets. The last target closes the remaining
+  position and is reported as an `EXIT`.
 - **Position ledger instead of position data:** the entry/exit classification
   uses the study's own position ledger, which is advanced by the fills
   themselves (see above). This is deliberate: `sc.GetTradePosition()` is updated
@@ -416,8 +576,28 @@ the e-mail settings in Sierra Chart
   belongs to). They are created automatically; after replacing the DLL the
   ledger starts at the position that the trade service reports, so an open
   position is adopted correctly.
+- **Up to four targets (new in this version).** One input was appended at the
+  end of the input list (**Additional Targets**). It is empty by default, so a
+  chartbook that is opened with the new DLL keeps the previous single-target
+  behaviour until the input is filled. The existing inputs keep their position
+  and value.
+- **New context menu entries.** For each order type the study now adds the
+  `- 2 Targets`, `- 3 Targets` and `- 4 Targets` variants. Because ACSIL does
+  not support submenus, they are flat entries. The variants are shown only
+  when the **Additional Targets** input provides enough percentages.
+- **Multiple targets use `StopAllPrice` and OCO group quantities.** The study
+  now uses `OCOGroup1Quantity` … `OCOGroup4Quantity` and `StopAllPrice`, which
+  requires a current Sierra Chart version (the installed version already
+  provides these fields).
 
 ## Compatibility
+
+The multi-target order uses `Target1Price` … `Target4Price`,
+`OCOGroup1Quantity` … `OCOGroup4Quantity`, `StopAllPrice` and
+`AttachedOrderStopAllType`. These fields require a current Sierra Chart version;
+the installed header already provides them. On an older version the build fails
+in the multi-target part of `SubmitBracketOrder()`; either update Sierra Chart
+or keep the previous single-target version of the study.
 
 The study uses the ACSIL function `sc.GetSelectedUserDrawnDrawingFromChart()`
 (a newer function) for the currently selected drawing. If the build fails in an
@@ -438,16 +618,22 @@ trade-list lookup in `GetExitPnL()` – the P/L then falls back to
 
 The order fill handling was reworked: the study no longer stores internal order
 IDs (and therefore no longer needs the "most recently placed bracket" state).
-The inputs 11 and 12 were renamed – formerly **Notify on Stop Fill** and
-**Notify on Target Fill**, now **Notify on Exit Fill** and **Notify on Partial
-Fill**. Sierra Chart keeps the old Yes/No values for these input positions, so
-check the notification inputs once after replacing the DLL.
+The inputs 11 and 12 were renamed – formerly **Notify on
+Stop Fill** and **Notify on Target Fill**, now **Notify on Exit Fill** and
+**Notify on Partial Fill**. Sierra Chart keeps the old Yes/No values for these
+input positions, so check the notification inputs once after replacing the
+DLL.
 
-The profit/loss block and the chart image are new. Two inputs were **appended**
-at the end of the input list (**Save Chart Image on Exit**, **Chart Image
-Include Overlays**), so all existing inputs keep their position and value. After
-replacing the DLL, set **Save Chart Image on Exit** if the image should be
-written; the profit/loss block is always active for exits and needs no input.
+The profit/loss block and the chart image are new. Two inputs were
+**appended** at the end of the input list (**Save Chart Image on Exit**,
+**Chart Image Include Overlays**), so all existing inputs keep their position
+and value. After replacing the DLL, set **Save Chart Image on Exit** if the
+image should be written. The profit/loss block is always active for exits and
+needs no input.
+
+The multi-target feature appends one more input at the end of the list
+(**Additional Targets**). It is empty by default, so the previous single-target
+behaviour is unchanged until it is filled.
 
 For correct commissions make sure that
 **Chart → Chart Settings → Trading → Use Symbol Commission Setting in Trade
