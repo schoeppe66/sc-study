@@ -1,4 +1,4 @@
-# v0.9.0 — Reward/Risk Bracket Orders
+# v1.0.0 — Reward/Risk Bracket Orders
 
 A Sierra Chart study that turns the **Reward/Risk** drawing into a risk-weighted
 **bracket order** (entry + stop loss + up to four targets) in one click, and
@@ -15,10 +15,15 @@ including the realized profit/loss, the commissions and the net result on exits.
 * **Up to four targets.** The Reward/Risk target is always included as 100 %.
   Up to three additional targets are defined as comma-separated percentages of
   the Reward/Risk target distance (for example `50,75` or `80,120,150`).
-* **Risk-based position size.** `Maximum loss / |Entry − Stop|`, calculated with
-  the tick size and the currency value per tick of the symbol that is actually
-  traded — so it also sizes correctly with cross-trading (e.g. chart ES, trade
-  MES) — and capped by *Maximum Position Size*.
+* **Risk-based position size.** `Maximum loss / (price risk + round turn
+  commission per contract)`, calculated with the tick size and the currency
+  value per tick of the symbol that is actually traded — so it also sizes
+  correctly with cross-trading (e.g. chart ES, trade MES) — and capped by
+  *Maximum Position Size*.
+* **Configurable commissions.** The commission source can be *Sierra Chart* or
+  the study input **Commission per Contract (Round Turn)**. The selected
+  commission is included in position sizing and in the net profit/loss reported
+  on exits.
 * **Bracket order.** The entry is sent with a common stop loss and one to four
   targets, Day or GTC, live or in simulation.
 * **Fill notifications.** One message per trade event: partial executions of one
@@ -29,6 +34,32 @@ including the realized profit/loss, the commissions and the net result on exits.
   every exit.
 * **Everything else is reported too** — including manual trades and fills of
   other symbols in the same trade account.
+
+## What's new in v1.0.0
+
+* **Commission input.** Two inputs are appended at the end of the list:
+  **Commission Source** (`Sierra Chart` / `Study Inputs`, default
+  `Sierra Chart`) and **Commission per Contract (Round Turn)** (default
+  `0.00`). With `Study Inputs`, the configured all-in round turn amount replaces
+  both Sierra Chart commission sources and is marked `(configured)` in the
+  message. An explicit `0` means commission-free.
+* **Commission in the position size.** `Maximum Loss` now covers the price risk
+  plus the round turn commission per contract. The commission is included
+  before the quantity is rounded. With the default source `Sierra Chart`, the
+  symbol's `RoundTurnCommission` is used as the pre-trade estimate; the actual
+  commission from the Trades list is used later for the reported profit/loss.
+  With `Study Inputs`, the configured value is used for both.
+  * Example: Maximum Loss `500`, price risk `100` and round turn `4` per
+    contract → `500 / 104 = 4.807` → `4` contracts with **Round Quantity Down
+    = Yes**. The planned loss at the stop is `4 × 104 = 416`.
+  * `Round Quantity Down = No` still rounds half-up and can exceed the Maximum
+    Loss; use `Yes` for a hard limit.
+  * Slippage and other costs are not part of the calculation.
+* **Commission in the net result.** On exits, `Net = P/L − commission`. Partial
+  exits are charged only for the closed quantity. If the gross P/L comes from
+  `sc.GetTradePosition().LastTradeProfitLoss`, it may already include a Sierra
+  Chart commission; the message then shows the commission but omits `Net`
+  instead of deducting it twice.
 
 ## What's new in v0.9.0
 
@@ -71,6 +102,17 @@ including the realized profit/loss, the commissions and the net result on exits.
   reported as `ENTRY`, `EXIT` or `PARTIAL EXIT` instead of `FILL | Position n/a`.
   Symbol matching is case-insensitive.
 
+## Upgrading from v0.9.0
+
+* The new inputs **Commission Source** and **Commission per Contract (Round
+  Turn)** are appended at the end of the list. All existing inputs keep their
+  position and value. The source defaults to **Sierra Chart**.
+* Position sizes can become smaller: **Maximum Loss** now includes the selected
+  round turn commission. With the default source, check the **Round Turn
+  Commission** in the Sierra Chart symbol settings; alternatively use
+  **Commission Source = Study Inputs** with an account-specific all-in amount.
+* For a hard maximum-loss limit keep **Round Quantity Down = Yes**.
+
 ## Upgrading from v0.8.0
 
 * The new **Additional Targets** input is appended at the end of the input list.
@@ -98,9 +140,11 @@ including the realized profit/loss, the commissions and the net result on exits.
   *Trade → Trade Simulation Mode On* must be consistent with the study input
   *Send Orders To Trade Service*, and a trade account must be selected on the
   chart.
-* For correct commissions: *Chart → Chart Settings → Trading → Use Symbol
-  Commission Setting in Trade List and Statistics Calculations* = *Yes*, and a
-  *Round Turn Commission* configured in the symbol settings.
+* For correct Sierra Chart commissions: *Chart → Chart Settings → Trading → Use
+  Symbol Commission Setting in Trade List and Statistics Calculations* = *Yes*,
+  and a *Round Turn Commission* configured in the symbol settings.
+  Alternatively set **Commission Source = Study Inputs** and enter the all-in
+  round turn amount in **Commission per Contract (Round Turn)**.
 
 ## Installation
 
@@ -116,7 +160,10 @@ including the realized profit/loss, the commissions and the net result on exits.
    `RewardRiskBracketOrders_64` → study *Reward/Risk Bracket Orders* → *Add*.
 5. Optional: set **Additional Targets** to percentages such as `50,75` or
    `80,120,150` to enable the 2-, 3- and 4-target entries.
-6. Draw the Reward/Risk tool (*Begin* = stop loss, *End* = entry, *Third* =
+6. Optional: set **Commission Source** and **Commission per Contract (Round
+   Turn)** if the commission should come from the study instead of Sierra
+   Chart.
+7. Draw the Reward/Risk tool (*Begin* = stop loss, *End* = entry, *Third* =
    target), right-click the chart and choose the bracket entry and target count.
 
 ## Notes

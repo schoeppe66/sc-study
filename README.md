@@ -38,12 +38,19 @@ risk-weighted **bracket order** (Entry + Stop Loss + up to four Targets).
    Clicking an entry calculates the position size:
 
    ```
-   Position size = Maximum loss / |Entry - Stop Loss|
+   Price risk per contract = |Entry - Stop Loss| / Tick size × Currency value per tick
+   Risk per contract       = Price risk per contract + Round turn commission per contract
+   Position size           = Maximum loss / Risk per contract
    ```
 
    The currency distance is accounted for via the **tick size** and the
    **currency value per tick of the actually traded symbol** (so it also works
    for futures and for cross-trading, see below).
+
+   The **round turn commission per contract** is added to the price risk, so
+   the **Maximum Loss** covers both the loss at the stop and the commission for
+   opening and closing the position. The commission source and the exact rules
+   are described under [Commissions](#commissions).
 
    If a **Maximum Position Size** is set, the calculated quantity is capped
    at it.
@@ -88,7 +95,7 @@ risk-weighted **bracket order** (Entry + Stop Loss + up to four Targets).
 
 | Input | Type | Default | Meaning |
 |---|---|---|---|
-| Maximum Loss (Currency) | Number | 500 | **Maximum loss** per trade (the required input) |
+| Maximum Loss (Currency) | Number | 500 | **Maximum loss** per trade, including the selected round turn commission for the calculated quantity (the required input) |
 | Trade Account | Text | empty | Trading account; empty = account of the chart |
 | Time In Force | List | Good Till Canceled | `Day` or `Good Till Canceled` |
 | Send Orders To Trade Service | Yes/No | No | Yes = live order to the service, No = simulation |
@@ -108,6 +115,8 @@ risk-weighted **bracket order** (Entry + Stop Loss + up to four Targets).
 | Chart Image Include Overlays | Yes/No | No | Yes = the image also contains the windows placed above the chart |
 | Chart Image Folder (blank = automatic) | Text | empty | Folder in which the PNG files are searched; empty = `…\Images\` next to the Sierra Chart `Data` folder |
 | Additional Targets (% of RR Target, comma sep., max 3) | Text | empty | Additional targets as percentages of the Reward/Risk target distance, e.g. `50,75` or `80,120,150`; empty = only the Reward/Risk target |
+| Commission Source | List | Sierra Chart | `Sierra Chart` or `Study Inputs`; selects the source for position sizing and net profit/loss |
+| Commission per Contract (Round Turn) | Number | 0.00 | All-in commission for opening and closing one contract in account currency; used when **Commission Source = Study Inputs**; `0` = commission-free |
 
 ## Multiple targets (up to 4)
 
@@ -191,6 +200,79 @@ groups whose quantities match the target quantities. Every target except the
 last one closes only part of the position and is reported as a
 **`PARTIAL EXIT`**. Enable **Notify on Partial Fill** if you want alerts,
 Telegram messages and e-mails for those intermediate targets.
+
+## Commissions
+
+Commissions are used in two places: the **position size** (maximum loss) and
+the **net profit/loss** reported on exits. The **Commission Source** input
+selects the source for both. With **Study Inputs**, both calculations use the
+same configured rate; with **Sierra Chart**, the position size uses the
+pre-trade estimate and the exit P/L may use the actual Trades list commission.
+
+| Commission Source | Position size (before the order) | Net P/L on exits |
+|---|---|---|
+| `Sierra Chart` | `sc.RoundTurnCommission` of the symbol, if configured | Commission from the Trades list when available; otherwise `sc.RoundTurnCommission × closed quantity`, marked `(est.)` |
+| `Study Inputs` | **Commission per Contract (Round Turn)** | The same configured value `× closed quantity`, marked `(configured)` |
+
+**Commission per Contract (Round Turn)** is the all-in amount in the account
+currency for opening **and** closing one contract. When **Commission Source**
+is `Study Inputs`, this value replaces both Sierra Chart commission sources.
+It is never added on top of them, and an explicit `0` means commission-free.
+
+### Position sizing
+
+The maximum loss is the total planned loss at the stop, including commissions:
+
+```
+Risk per contract = price risk per contract + round turn commission per contract
+Position size     = Maximum loss / Risk per contract
+```
+
+Example: Maximum Loss `500`, price risk `100` per contract, round turn `4`
+per contract:
+
+```
+500 / (100 + 4) = 4.807
+Round Quantity Down = Yes  →  4 contracts
+Planned loss at the stop    =  4 × 104 = 416
+```
+
+Without the commission the same inputs would have produced 5 contracts. The
+commission is included **before** the quantity is rounded.
+
+The existing **Round Quantity Down** input keeps its meaning:
+
+- `Yes` (default): quantity is rounded down, so the planned loss at the stop
+  stays within the maximum loss.
+- `No`: quantity is rounded half-up. As before, this can exceed the maximum
+  loss (in the example, 5 contracts × 104 = 520). Use `Yes` if the maximum
+  loss is a hard limit.
+
+Notes:
+
+- With **Commission Source = Sierra Chart**, the pre-trade value
+  `sc.RoundTurnCommission` is only an estimate. The Trades list may contain a
+  different actual commission. Use **Study Inputs** when the maximum loss must
+  include a known, account-specific commission.
+- If the Sierra Chart round turn commission is not configured, no commission
+  is included in the position size. The Trades list may still report a
+  commission later.
+- Slippage, exchange fees not included in the round turn value and other
+  costs are not part of the position size calculation. The commission is
+  included for the intended quantity; it does not change the target prices.
+- The study does not send the configured commission to the broker and does not
+  change Sierra Chart's own Trade List or trade statistics.
+
+### Net profit/loss
+
+For exits, `Net = P/L − commission`. A partial exit is charged only for the
+closed quantity, so the commission of the full position is distributed across
+the exits. Entry and add fills do not show a P/L block and therefore no
+commission.
+
+The manual value affects only the study's own calculations and messages.
+Changing the inputs affects future position sizes and messages; already
+reported trades are not recalculated.
 
 ## Attached order prices after the fill
 
@@ -359,6 +441,13 @@ closing part of a `REVERSE`) gets a profit/loss block in the message:
 EXIT | SELL 10 M2K-202612-CME-USD @ 2780.70000 (avg. of 6 fills) | Position 10 -> 0 | P/L: +484.00 | Commission: 12.40 (est.) | Net: +471.60 | Order #2766 | ...
 ```
 
+With `Commission Source = Study Inputs`, the block uses the configured value
+and marks it as `(configured)`:
+
+```
+EXIT | ... | P/L: +484.00 | Commission: 40.00 (configured) | Net: +444.00 | ...
+```
+
 - **P/L** is the realized gross profit/loss of the closed quantity. The study
   searches the trade that the event closed in the chart's **Trades list**
   (`sc.GetTradeListSize()` / `sc.GetTradeListEntry()`) – first by the exit
@@ -369,20 +458,26 @@ EXIT | SELL 10 M2K-202612-CME-USD @ 2780.70000 (avg. of 6 fills) | Position 10 -
   Otherwise the **Round Turn Commission** of the symbol
   (`sc.RoundTurnCommission`, configured under **Global Settings → Symbol
   Settings**) is used and marked with `(est.)`:
-  `Commission: 7.62 (est.)`.
-- **Net** = P/L − commission.
+  `Commission: 7.62 (est.)`. With **Commission Source = Study Inputs**, the
+  configured **Commission per Contract (Round Turn)** is used instead and
+  marked with `(configured)`; see [Commissions](#commissions).
+- **Net** = P/L − commission. It is shown only when the P/L is known to be
+  commission-free.
 
 Notes:
 
 - For the Trades list to know the commission, the chart setting
   **Chart → Chart Settings → Trading → Use Symbol Commission Setting in Trade
   List and Statistics Calculations** must be set to **Yes**. Without it the
-  study falls back to the estimate described above.
+  study falls back to the estimate described above. This setting is not needed
+  when **Commission Source = Study Inputs**.
 - If the trade cannot be found in the Trades list (for example during a
   **Bar Replay**, or when the fill belongs to a trade account that the chart's
   Trades list does not contain), the profit/loss of the last completed trade
   from `sc.GetTradePosition()` is used. If that value is not available either,
-  the message shows `P/L: n/a` instead of a wrong number.
+  the message shows `P/L: n/a` instead of a wrong number. The value from
+  `sc.GetTradePosition()` may already include a Sierra Chart commission; in
+  that case the commission is still shown, but no `Net` is added.
 - The block is also written to the Message Log and is part of the e-mail and
   alert text, not only of the Telegram message.
 - The currency is not formatted with a symbol, because Sierra Chart does not
@@ -561,8 +656,8 @@ the e-mail settings in Sierra Chart
 - The study prefers the **currently selected** Reward/Risk tool; if none is
   selected, the most recently drawn/modified one is used.
 - If the calculated quantity is < 1, a message appears in the log and no order
-  is sent (e.g. if the maximum loss is too small or the stop distance is too
-  large).
+  is sent (e.g. if the maximum loss is too small, the stop distance is too large
+  or the round turn commission per contract uses up the risk budget).
 - For the direction, it is checked whether the drawing is consistent
   (buy: Stop < Entry < Target, sell: Target < Entry < Stop). On inconsistency,
   no order is sent.
@@ -596,6 +691,19 @@ the e-mail settings in Sierra Chart
   now uses `OCOGroup1Quantity` … `OCOGroup4Quantity` and `StopAllPrice`, which
   requires a current Sierra Chart version (the installed version already
   provides these fields).
+- **Commissions are part of the position size.** The **Maximum Loss** now
+  covers the price risk plus the selected round turn commission per contract.
+  With **Commission Source = Sierra Chart**, the symbol's **Round Turn
+  Commission** is used for sizing. A configured commission therefore reduces
+  the calculated quantity compared with earlier versions.
+- **Two commission inputs were appended** after **Additional Targets**:
+  **Commission Source** and **Commission per Contract (Round Turn)**.
+  Existing inputs keep their position and value. The default source is
+  **Sierra Chart**.
+- **No Net when the gross P/L cannot be separated from commissions.** If the
+  study has to use `sc.GetTradePosition().LastTradeProfitLoss`, that value may
+  already include a Sierra Chart commission. The message then shows the
+  commission but omits `Net` instead of deducting it twice.
 
 ## Compatibility
 
@@ -618,8 +726,8 @@ string functions (`sc.GetPersistentSCString()` / `sc.SetPersistentSCString()`).
 If the build fails on an older Sierra Chart version because of these functions,
 comment out the call to `ProcessPendingChartImage()` (image) respectively the
 trade-list lookup in `GetExitPnL()` – the P/L then falls back to
-`s_SCPositionData::LastTradeProfitLoss` and the commission to
-`sc.RoundTurnCommission`.
+`s_SCPositionData::LastTradeProfitLoss`; the commission still follows the
+selected **Commission Source** (for Sierra Chart, `sc.RoundTurnCommission`).
 
 ### Upgrading from the previous version
 
@@ -642,10 +750,21 @@ The multi-target feature appends one more input at the end of the list
 (**Additional Targets**). It is empty by default, so the previous single-target
 behaviour is unchanged until it is filled.
 
-For correct commissions make sure that
+The commission feature appends two inputs at the end of the list
+(**Commission Source** and **Commission per Contract (Round Turn)**). The source
+defaults to **Sierra Chart**, so the previous commission source is kept. After
+replacing the DLL, check the **Commission Source** and the **Commission per
+Contract (Round Turn)** inputs if a study-specific commission is wanted. Note
+that the position size now includes the commission: with the Sierra Chart
+source, make sure the symbol's **Round Turn Commission** is correct, otherwise
+the calculated quantity may not match the intended risk budget.
+
+For correct Sierra Chart commissions make sure that
 **Chart → Chart Settings → Trading → Use Symbol Commission Setting in Trade
 List and Statistics Calculations** is set to **Yes** and that the **Round Turn
-Commission** is configured in the symbol settings.
+Commission** is configured in the symbol settings. Alternatively, set
+**Commission Source = Study Inputs** and enter the all-in round turn amount in
+**Commission per Contract (Round Turn)**.
 
 ## Lizenz
 

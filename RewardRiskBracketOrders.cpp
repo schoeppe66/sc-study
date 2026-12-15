@@ -24,8 +24,11 @@
 //   plus, depending on the "Additional Targets" input, variants for
 //   2, 3 and 4 targets (e.g. "RR Auto Size: Buy Limit Bracket - 3 Targets").
 //
-//   When an entry is clicked, the position size is calculated:
-//        Position size = Maximum loss / |Entry - Stop Loss|
+//   When an entry is clicked, the position size is calculated from the
+//   maximum loss and the total risk per contract:
+//        Risk per contract = |Entry - Stop Loss| converted to account currency
+//                            + round turn commission per contract
+//        Position size     = Maximum loss / Risk per contract
 //   and the trade is sent as a bracket order. Up to four targets are
 //   supported. The Reward/Risk tool itself provides the 100 % target;
 //   additional targets are entered as comma separated percentages of the
@@ -35,6 +38,10 @@
 //
 //   Additionally:
 //     - The "Maximum Position Size" input caps the position size.
+//     - Commissions can be taken from Sierra Chart or configured directly
+//       in the study as a round turn amount per contract. The configured
+//       commission is included in the position size (maximum loss) and in
+//       the net profit/loss reported for exits.
 //     - Order fills are reported (Message Log, alert sound/Alerts Manager,
 //       Telegram, e-mail). For exits the realized profit/loss, the
 //       commissions and the net result are part of the message.
@@ -108,6 +115,11 @@
 //     from the Trades list when Sierra Chart provides it, otherwise the round
 //     turn commission of the symbol (sc.RoundTurnCommission) is used as an
 //     estimate and marked "(est.)" in the message.
+//
+//     With "Commission Source" = "Study Inputs", the configured "Commission
+//     per Contract (Round Turn)" replaces both Sierra Chart sources. It is
+//     also included in the position size calculation and is marked
+//     "(configured)" in the message.
 //
 //     Note: The chart setting "Use Symbol Commission Setting in Trade List
 //     and Statistics Calculations" (Chart >> Chart Settings >> Trading)
@@ -213,6 +225,28 @@ enum BracketAction
     BRACKET_ACTION_BUY_STOP_LIMIT  = 2,
     BRACKET_ACTION_SELL_LIMIT      = 3,
     BRACKET_ACTION_SELL_STOP_LIMIT = 4
+};
+
+// Source of the commission used for position sizing and profit/loss.
+enum ECommissionSource
+{
+    COMMISSION_SOURCE_SIERRA_CHART = 0,
+    COMMISSION_SOURCE_STUDY_INPUTS = 1
+};
+
+// ----------------------------------------------------------------------------
+// Study inputs that control commissions.
+// ----------------------------------------------------------------------------
+struct s_CommissionSettings
+{
+    int    Source;
+    double RoundTurnPerContract;
+
+    s_CommissionSettings()
+        : Source(COMMISSION_SOURCE_SIERRA_CHART)
+        , RoundTurnPerContract(0.0)
+    {
+    }
 };
 
 // ----------------------------------------------------------------------------
@@ -468,6 +502,31 @@ static void GetTradeSymbolSettings(SCStudyInterfaceRef sc, SCString& TradeSymbol
 }
 
 // ----------------------------------------------------------------------------
+// Returns the round turn commission per contract from the selected source.
+//
+//   Sierra Chart: the symbol's round turn commission (sc.RoundTurnCommission).
+//                 This is the value available BEFORE a trade is executed. The
+//                 actual commission from the Trades list is used later for the
+//                 reported profit/loss when Sierra Chart provides it.
+//   Study Inputs: the configured "Commission per Contract (Round Turn)" value.
+//
+// The same helper is used for position sizing and for the profit/loss
+// fallback, so both use the same source. A negative value is treated as 0.
+// ----------------------------------------------------------------------------
+static double GetRoundTurnCommissionPerContract(SCStudyInterfaceRef sc,
+                                                const s_CommissionSettings& Settings)
+{
+    double RoundTurn = 0.0;
+
+    if (Settings.Source == COMMISSION_SOURCE_STUDY_INPUTS)
+        RoundTurn = Settings.RoundTurnPerContract;
+    else
+        RoundTurn = (double)sc.RoundTurnCommission;
+
+    return (RoundTurn > 0.0) ? RoundTurn : 0.0;
+}
+
+// ----------------------------------------------------------------------------
 // Classification of a trade event.
 //
 // The position before and after the event comes from the study's position
@@ -609,22 +668,31 @@ static bool ShouldNotify(const s_FillDescription& Description,
 // configured under Global Settings >> Symbol Settings) is used as an estimate
 // and marked "(est.)" in the message.
 //
+// With "Commission Source" set to "Study Inputs", the "Commission per
+// Contract (Round Turn)" input replaces both Sierra Chart sources. The
+// configured value is also used when the position size is calculated before
+// an order is submitted. It is marked "(configured)" in the message.
+//
 // Only exits are evaluated: EXIT, the closing part of a REVERSE and
 // PARTIAL EXIT.
 // ----------------------------------------------------------------------------
 struct s_ExitPnL
 {
     bool    Available;             // gross profit/loss is known
+    bool    GrossCommissionFree;   // gross value is known to exclude commissions
     bool    CommissionAvailable;   // a commission value is known
     bool    CommissionIsEstimate;  // commission derived from sc.RoundTurnCommission
+    bool    CommissionIsConfigured; // commission from the study input
     double  ClosedQuantity;
     double  GrossProfitLoss;
     double  Commission;
 
     s_ExitPnL()
         : Available(false)
+        , GrossCommissionFree(false)
         , CommissionAvailable(false)
         , CommissionIsEstimate(false)
+        , CommissionIsConfigured(false)
         , ClosedQuantity(0.0)
         , GrossProfitLoss(0.0)
         , Commission(0.0)
@@ -848,10 +916,19 @@ static bool IsExitOrderOfClosedTrade(SCStudyInterfaceRef sc, uint64_t OrderID)
 // ----------------------------------------------------------------------------
 // Determines profit/loss and commissions for an exit event.
 // PositionData may be NULL when the position could not be determined.
+//
+// The gross profit/loss and the commission are resolved separately:
+//   - gross: Trades list, then LastTradeProfitLoss as a fallback
+//   - commission: selected source (Sierra Chart or Study Inputs)
+//
+// Net is only reported when the gross value is known to be commission-free.
+// LastTradeProfitLoss may already include a Sierra Chart commission, so it
+// must not be combined with another commission deduction.
 // ----------------------------------------------------------------------------
 static s_ExitPnL GetExitPnL(SCStudyInterfaceRef sc,
                             const s_FillEvent& Event,
-                            const s_SCPositionData* PositionData)
+                            const s_SCPositionData* PositionData,
+                            const s_CommissionSettings& CommissionSettings)
 {
     s_ExitPnL PnL;
 
@@ -890,7 +967,8 @@ static s_ExitPnL GetExitPnL(SCStudyInterfaceRef sc,
 
     // 1) The trade from the Trades list.
     s_ACSTrade Trade;
-    if (GetClosedTradeForOrder(sc, Event.OrderID, Event.LastFillDateTime, true, Trade))
+    const bool TradeFound = GetClosedTradeForOrder(sc, Event.OrderID, Event.LastFillDateTime, true, Trade);
+    if (TradeFound)
     {
         // The entry/exit prices of the trade row are combined with the quantity
         // that this event actually closed, so a partial exit reports only the
@@ -903,6 +981,7 @@ static s_ExitPnL GetExitPnL(SCStudyInterfaceRef sc,
 
             PnL.GrossProfitLoss = CurrencyValueForPriceMove(PriceMove, TickSize, CurrencyValuePerTick) * PnL.ClosedQuantity;
             PnL.Available = true;
+            PnL.GrossCommissionFree = true;
         }
         else if (Trade.TradeProfitLoss != 0.0)
         {
@@ -913,12 +992,7 @@ static s_ExitPnL GetExitPnL(SCStudyInterfaceRef sc,
             PnL.GrossProfitLoss = Trade.TradeProfitLoss
                                 + ((Trade.Commission > 0.0) ? Trade.Commission : 0.0);
             PnL.Available = true;
-        }
-
-        if (Trade.Commission > 0.0)
-        {
-            PnL.Commission = Trade.Commission;
-            PnL.CommissionAvailable = true;
+            PnL.GrossCommissionFree = true;
         }
     }
 
@@ -932,15 +1006,39 @@ static s_ExitPnL GetExitPnL(SCStudyInterfaceRef sc,
         PnL.Available = true;
     }
 
-    // 3) Commission estimate from the round turn commission of the symbol.
-    if (!PnL.CommissionAvailable)
+    // 3) Commission from the selected source.
+    //
+    //    Study Inputs: the configured round turn value always wins, including
+    //                  an explicit 0 (commission-free).
+    //    Sierra Chart: the actual Trades list commission first, then the
+    //                  round turn commission of the symbol as an estimate.
+    if (CommissionSettings.Source == COMMISSION_SOURCE_STUDY_INPUTS)
     {
-        const double RoundTurnCommission = (double)sc.RoundTurnCommission;
-        if (RoundTurnCommission > 0.0 && PnL.ClosedQuantity > 0.0)
+        if (PnL.ClosedQuantity > 0.0)
         {
-            PnL.Commission = RoundTurnCommission * PnL.ClosedQuantity;
+            PnL.Commission = GetRoundTurnCommissionPerContract(sc, CommissionSettings)
+                           * PnL.ClosedQuantity;
             PnL.CommissionAvailable = true;
-            PnL.CommissionIsEstimate = true;
+            PnL.CommissionIsConfigured = true;
+        }
+    }
+    else
+    {
+        if (TradeFound && Trade.Commission > 0.0)
+        {
+            PnL.Commission = Trade.Commission;
+            PnL.CommissionAvailable = true;
+        }
+
+        if (!PnL.CommissionAvailable)
+        {
+            const double RoundTurnCommission = GetRoundTurnCommissionPerContract(sc, CommissionSettings);
+            if (RoundTurnCommission > 0.0 && PnL.ClosedQuantity > 0.0)
+            {
+                PnL.Commission = RoundTurnCommission * PnL.ClosedQuantity;
+                PnL.CommissionAvailable = true;
+                PnL.CommissionIsEstimate = true;
+            }
         }
     }
 
@@ -967,13 +1065,21 @@ static SCString BuildExitPnLText(const s_ExitPnL& PnL)
     if (PnL.CommissionAvailable)
     {
         SCString Part;
+        const char* SourceText = "";
+
+        if (PnL.CommissionIsEstimate)
+            SourceText = " (est.)";
+        else if (PnL.CommissionIsConfigured)
+            SourceText = " (configured)";
 
         Part.Format(" | Commission: %.2f%s",
                     PnL.Commission,
-                    PnL.CommissionIsEstimate ? " (est.)" : "");
+                    SourceText);
         Text += Part;
 
-        if (PnL.Available)
+        // A net value is only meaningful when the gross value is known to
+        // exclude commissions. LastTradeProfitLoss may already include them.
+        if (PnL.Available && PnL.GrossCommissionFree)
         {
             Part.Format(" | Net: %+.2f", PnL.GrossProfitLoss - PnL.Commission);
             Text += Part;
@@ -1504,7 +1610,8 @@ static void SyncFillMonitor(SCStudyInterfaceRef sc, int FillCount, bool UseSyste
 //   PERSISTENT_LEDGER_SYMBOL      - symbol the ledger refers to
 // ----------------------------------------------------------------------------
 static void ProcessOrderFills(SCStudyInterfaceRef sc,
-                              const s_FillNotificationSettings& Settings)
+                              const s_FillNotificationSettings& Settings,
+                              const s_CommissionSettings& CommissionSettings)
 {
     int&    MonitorReady     = sc.GetPersistentInt(PERSISTENT_FILL_MONITOR_READY);
     int&    LastFillCount    = sc.GetPersistentInt(PERSISTENT_LAST_FILL_COUNT);
@@ -1682,7 +1789,8 @@ static void ProcessOrderFills(SCStudyInterfaceRef sc,
             ExitFillDetected = true;
 
             Event.PnL = GetExitPnL(sc, Event,
-                                   (PositionDataValid && EventCount == 1) ? &PositionData : NULL);
+                                   (PositionDataValid && EventCount == 1) ? &PositionData : NULL,
+                                   CommissionSettings);
             Event.PnLValid = true;
         }
 
@@ -2151,6 +2259,7 @@ static void SplitQuantityAcrossTargets(int Quantity, int TargetCount, int* Quant
 // ----------------------------------------------------------------------------
 static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
                                const s_BracketOrderSettings& Settings,
+                               const s_CommissionSettings& CommissionSettings,
                                int RequestedTargetCount)
 {
     // 1) Read Entry / Stop / Target from the Reward/Risk tool.
@@ -2186,7 +2295,9 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
         }
     }
 
-    // 3) Calculate the position size from the maximum loss.
+    // 3) Calculate the position size from the maximum loss. The maximum loss
+    //    covers the price risk and the round turn commission per contract
+    //    (the commission of both the entry and the exit).
     //    Important: use the tick size and currency value per tick of the
     //    TRADED symbol (cross-trading, e.g. Chart ES / Trade MES).
     SCString TradeSymbol;
@@ -2196,19 +2307,24 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
 
     const double RiskPerUnitInPrice = fabs((double)EntryPrice - (double)StopPrice);
 
-    double RiskPerUnitInCurrency = 0.0;
+    double PriceRiskPerUnitInCurrency = 0.0;
     if (TickSizeForTrade > 0.0)
-        RiskPerUnitInCurrency = (RiskPerUnitInPrice / TickSizeForTrade) * CurrencyValuePerTickForTrade;
+        PriceRiskPerUnitInCurrency = (RiskPerUnitInPrice / TickSizeForTrade) * CurrencyValuePerTickForTrade;
     else
-        RiskPerUnitInCurrency = RiskPerUnitInPrice; // Fallback: 1 currency unit per price unit
+        PriceRiskPerUnitInCurrency = RiskPerUnitInPrice; // Fallback: 1 currency unit per price unit
 
-    if (RiskPerUnitInCurrency <= 0.0)
+    if (PriceRiskPerUnitInCurrency <= 0.0)
     {
-        AddLogMessage(sc, "Reward/Risk Bracket Orders: Risk per unit is 0. Check stop loss and entry.", 1);
+        AddLogMessage(sc, "Reward/Risk Bracket Orders: Price risk per unit is 0. Check stop loss and entry.", 1);
         return;
     }
 
-    const double RawQuantity = (double)Settings.MaxLoss / RiskPerUnitInCurrency;
+    const double RoundTurnCommissionPerContract =
+        GetRoundTurnCommissionPerContract(sc, CommissionSettings);
+    const double TotalRiskPerUnitInCurrency =
+        PriceRiskPerUnitInCurrency + RoundTurnCommissionPerContract;
+
+    const double RawQuantity = (double)Settings.MaxLoss / TotalRiskPerUnitInCurrency;
     int Quantity = 0;
     if (Settings.RoundDown)
         Quantity = (int)floor(RawQuantity);
@@ -2218,7 +2334,9 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
     if (Quantity < 1)
     {
         SCString Message;
-        Message.Format("Reward/Risk Bracket Orders: Calculated quantity is less than 1 (%.3f). Increase the maximum loss or reduce the stop/entry risk.", RawQuantity);
+        Message.Format("Reward/Risk Bracket Orders: Calculated quantity is less than 1 (%.3f). Risk per contract is %.2f (price risk %.2f + round turn commission %.2f). Increase the maximum loss or reduce the stop/entry risk or commission.",
+                       RawQuantity, TotalRiskPerUnitInCurrency,
+                       PriceRiskPerUnitInCurrency, RoundTurnCommissionPerContract);
         AddLogMessage(sc, Message, 1);
         return;
     }
@@ -2394,11 +2512,12 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
 
         if (RequestedTargetCount <= 1)
         {
-            Message.Format("Reward/Risk Bracket Orders: %s | Symbol=%s | Quantity=%d%s | Entry=%.5f | Stop=%.5f | Target=%.5f | Risk/Unit=%.2f | Max. Loss=%.2f",
+            Message.Format("Reward/Risk Bracket Orders: %s | Symbol=%s | Quantity=%d%s | Entry=%.5f | Stop=%.5f | Target=%.5f | Price Risk/Contract=%.2f | Round Turn/Contract=%.2f | Risk/Contract=%.2f | Max. Loss=%.2f",
                            ActionName, TradeSymbol.GetChars(), Quantity,
                            QuantityCapped ? " (capped)" : "",
                            EntryPrice, StopPrice, TargetPrice,
-                           RiskPerUnitInCurrency, Settings.MaxLoss);
+                           PriceRiskPerUnitInCurrency, RoundTurnCommissionPerContract,
+                           TotalRiskPerUnitInCurrency, Settings.MaxLoss);
         }
         else
         {
@@ -2414,11 +2533,12 @@ static void SubmitBracketOrder(SCStudyInterfaceRef sc, int Action,
                 TargetList += Part;
             }
 
-            Message.Format("Reward/Risk Bracket Orders: %s | Symbol=%s | Quantity=%d%s | Entry=%.5f | Stop=%.5f | Targets=%s | Risk/Unit=%.2f | Max. Loss=%.2f",
+            Message.Format("Reward/Risk Bracket Orders: %s | Symbol=%s | Quantity=%d%s | Entry=%.5f | Stop=%.5f | Targets=%s | Price Risk/Contract=%.2f | Round Turn/Contract=%.2f | Risk/Contract=%.2f | Max. Loss=%.2f",
                            ActionName, TradeSymbol.GetChars(), Quantity,
                            QuantityCapped ? " (capped)" : "",
                            EntryPrice, StopPrice, TargetList.GetChars(),
-                           RiskPerUnitInCurrency, Settings.MaxLoss);
+                           PriceRiskPerUnitInCurrency, RoundTurnCommissionPerContract,
+                           TotalRiskPerUnitInCurrency, Settings.MaxLoss);
         }
 
         AddLogMessage(sc, Message, 1);
@@ -2459,6 +2579,8 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
     SCInputRef Input_ImageIncludeOverlays = sc.Input[17];
     SCInputRef Input_ChartImageFolder     = sc.Input[18];
     SCInputRef Input_AdditionalTargets    = sc.Input[19];
+    SCInputRef Input_CommissionSource     = sc.Input[20];
+    SCInputRef Input_CommissionRoundTurn  = sc.Input[21];
 
     if (sc.SetDefaults)
     {
@@ -2471,13 +2593,14 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
             "As long as a Reward/Risk tool is active on the chart, the entries Buy Limit, "
             "Buy Stop Limit, Sell Limit and Sell Stop Limit appear in the context menu, "
             "with additional entries for 2, 3 and 4 targets when the percentage input "
-            "supports them. On click, the position size "
-            "(Maximum Loss / |Entry - Stop|) is calculated, distributed across the "
-            "targets and the trade is sent as a bracket order. Executed fills are "
-            "reported in the Message Log and can additionally trigger an alert, a "
-            "Telegram message and an e-mail. For exits the realized profit/loss, the "
-            "commissions and the net result are included and a chart image can be "
-            "saved to a file.";
+            "supports them. On click, the position size is calculated from the "
+            "Maximum Loss and the total risk per contract (price risk plus round "
+            "turn commission), distributed across the targets and the trade is sent "
+            "as a bracket order. The commission can be configured in the study or "
+            "taken from Sierra Chart. Executed fills are reported in the Message "
+            "Log and can additionally trigger an alert, a Telegram message and an "
+            "e-mail. For exits the realized profit/loss, the commissions and the net "
+            "result are included and a chart image can be saved to a file.";
 
         sc.AutoLoop    = 1;
         sc.GraphRegion = 0;
@@ -2557,8 +2680,22 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
         Input_AdditionalTargets.Name = "Additional Targets (% of RR Target, comma sep., max 3)";
         Input_AdditionalTargets.SetString("");
 
+        Input_CommissionSource.Name = "Commission Source";
+        Input_CommissionSource.SetCustomInputStrings("Sierra Chart;Study Inputs");
+        Input_CommissionSource.SetCustomInputIndex(0);
+
+        Input_CommissionRoundTurn.Name = "Commission per Contract (Round Turn)";
+        Input_CommissionRoundTurn.SetFloat(0.0f);
+        Input_CommissionRoundTurn.SetFloatLimits(0.0f, 1000000000.0f);
+
         return;
     }
+
+    // Commission source and round turn value used for position sizing and for
+    // the profit/loss reported on exits.
+    s_CommissionSettings CommissionSettings;
+    CommissionSettings.Source = Input_CommissionSource.GetIndex();
+    CommissionSettings.RoundTurnPerContract = (double)Input_CommissionRoundTurn.GetFloat();
 
     // Trading behavior.
     sc.AllowOnlyOneTradePerBar = 0;
@@ -2701,7 +2838,7 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
         FillSettings.IncludeOverlays  = Input_ImageIncludeOverlays.GetYesNo();
         FillSettings.ChartImageFolder = Input_ChartImageFolder.GetString();
 
-        ProcessOrderFills(sc, FillSettings);
+        ProcessOrderFills(sc, FillSettings, CommissionSettings);
 
         // The chart image of an exit fill is taken on a later update, so the
         // exit is already visible on the chart. This also runs when no fills
@@ -2746,7 +2883,7 @@ SCSFExport scsf_RewardRiskBracketOrders(SCStudyInterfaceRef sc)
             OrderSettings.MaxQuantity           = Input_MaxQuantity.GetInt();
             OrderSettings.AdditionalTargetsText = Input_AdditionalTargets.GetString();
 
-            SubmitBracketOrder(sc, Action, OrderSettings, RequestedTargetCount);
+            SubmitBracketOrder(sc, Action, OrderSettings, CommissionSettings, RequestedTargetCount);
         }
     }
 }
