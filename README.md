@@ -306,7 +306,11 @@ The study therefore polls the order fill list on every chart update:
    a new short entry (`ENTRY | SELL 6 ... | Position 0 -> -1`). The study
    therefore keeps its **own position ledger** (`sc.GetPersistentDouble()`): it
    starts with the position the trade service reports when the monitor is
-   initialized and is advanced by the signed quantity of every new fill.
+   initialized and is advanced by the signed quantity of every new fill. The
+   ledger follows the chart's traded symbol: when the symbol changes while the
+   study is running (contract rollover or a changed **Trade and Current Quote
+   Symbol**), it is reset for the new symbol and starts again from the position
+   the trade service reports.
 7. As a safety net the **Trades list** is checked as well: when the order is the
    exit order of a closed trade, the event is reported as an **exit** even if the
    position ledger comes to a different result.
@@ -519,8 +523,11 @@ the e-mail settings in Sierra Chart
   themselves (see above). This is deliberate: `sc.GetTradePosition()` is updated
   asynchronously by the trade service and was observed to be wrong at the moment
   the exit fills were reported, which turned an exit into a new short entry.
-  The ledger is initialized from `sc.GetTradePosition()` when the study starts
-  and is corrected by the Trades list safety net described above.
+  The ledger is initialized from `sc.GetTradePosition()` when the study starts,
+  follows the traded symbol if it changes while the study is running, and is
+  corrected by the Trades list safety net described above. A contract rollover
+  or a changed **Trade and Current Quote Symbol** therefore does not leave the
+  ledger on the old symbol.
 - **Fills of another symbol** of the same trade account (for example a manual
   trade in a second market) are still reported, but as plain `FILL` with
   `Position n/a`, because the ledger only covers the traded symbol.

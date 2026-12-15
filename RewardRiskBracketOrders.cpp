@@ -86,7 +86,10 @@
 //   "Position 0 -> -1"). The study therefore keeps its own position ledger: it
 //   starts with the position that the trade service reports when the monitor is
 //   initialized and is advanced by the signed quantity of every new fill (see
-//   ResetPositionLedger()).
+//   ResetPositionLedger()). If the traded symbol changes while the study is
+//   running (contract rollover, changed "Trade and Current Quote Symbol"), the
+//   ledger follows the new symbol and starts again from the position that the
+//   trade service reports (see UpdateLedgerSymbol()).
 //
 //   As a safety net the Trades list is consulted as well: when an order is the
 //   exit order of a closed trade, the fill is reported as an exit even if the
@@ -695,6 +698,13 @@ struct s_FillEvent
 // Entry, add, partial exit, exit and reverse are then derived from the fills
 // themselves and are always consistent with the reported quantities.
 //
+// The traded symbol of a chart can change while the study is running: a
+// contract rollover (e.g. M2K-202612 -> M2K-202703) or a changed "Trade and
+// Current Quote Symbol" under Chart >> Chart Settings. UpdateLedgerSymbol()
+// therefore checks the current traded symbol on every update and starts a new
+// ledger for it. Without this check the fills of the new symbol would no longer
+// match the stored symbol and would be reported as "FILL" with "Position n/a".
+//
 // Only fills of the traded symbol are applied to the ledger. Fills of another
 // symbol of the same trade account are still reported, but without a position
 // ("Position n/a"), because the ledger does not cover them.
@@ -714,14 +724,42 @@ static void ResetPositionLedger(SCStudyInterfaceRef sc)
 }
 
 // ----------------------------------------------------------------------------
+// Keeps the position ledger on the symbol the chart currently trades.
+//
+// Called on every update of the fill monitor. When the traded symbol differs
+// from the symbol stored in the ledger (contract rollover, changed "Trade and
+// Current Quote Symbol"), the ledger is reset for the new symbol. The starting
+// position is taken from the trade service, exactly as at monitor startup
+// (see ResetPositionLedger()).
+//
+// The fill monitor itself is not reset: LastFillCount and LastFillDateTime stay
+// valid, so historical fills are still skipped and the first fill of the new
+// symbol is processed normally.
+// ----------------------------------------------------------------------------
+static void UpdateLedgerSymbol(SCStudyInterfaceRef sc)
+{
+    const SCString CurrentSymbol = sc.GetRealTimeSymbol();
+    if (CurrentSymbol.GetLength() == 0)
+        return;   // no symbol available -> keep the existing ledger
+
+    const SCString& LedgerSymbol = sc.GetPersistentSCString(PERSISTENT_LEDGER_SYMBOL);
+    if (LedgerSymbol.GetLength() > 0
+        && LedgerSymbol.CompareNoCase(CurrentSymbol) == 0)
+        return;
+
+    ResetPositionLedger(sc);
+}
+
+// ----------------------------------------------------------------------------
 // True when the fill belongs to the symbol the position ledger tracks.
+// Symbol names are compared case-insensitively, matching UpdateLedgerSymbol().
 // ----------------------------------------------------------------------------
 static bool IsLedgerSymbol(const s_SCOrderFillData& Fill, const SCString& LedgerSymbol)
 {
     if (LedgerSymbol.GetLength() == 0 || Fill.Symbol.GetLength() == 0)
         return true;   // nothing to compare with -> assume the traded symbol
 
-    return (strcmp(Fill.Symbol.GetChars(), LedgerSymbol.GetChars()) == 0);
+    return (Fill.Symbol.CompareNoCase(LedgerSymbol) == 0);
 }
 
 // ----------------------------------------------------------------------------
@@ -1454,7 +1492,8 @@ static void SyncFillMonitor(SCStudyInterfaceRef sc, int FillCount, bool UseSyste
 //   1. Compare sc.GetOrderFillArraySize() with the last processed count.
 //   2. Read every new entry with sc.GetOrderFillEntry().
 //   3. Combine the executions of one order into a trade event and advance the
-//      position ledger.
+//      position ledger. If the traded symbol changed, the ledger is moved to
+//      the new symbol first (see UpdateLedgerSymbol()).
 //   4. Classify every event and report it via Message Log, alert, Telegram
 //      and/or e-mail.
 //
@@ -1483,9 +1522,15 @@ static void ProcessOrderFills(SCStudyInterfaceRef sc,
         return;
     }
 
+    // The traded symbol can change while the study is running (contract
+    // rollover, changed "Trade and Current Quote Symbol"). Keep the ledger on
+    // the current symbol, even during a full recalculation.
+    UpdateLedgerSymbol(sc);
+
     // Full recalculation (chart opened, study settings changed, ...): adopt
-    // the fills silently instead of alarming for historical executions. The
-    // ledger is not reset here, it is advanced by new fills only.
+    // the fills silently instead of alarming for historical executions. Apart
+    // from a traded-symbol change, the ledger is not reset here; it is advanced
+    // by new fills only.
     if (sc.IsFullRecalculation)
     {
         SyncFillMonitor(sc, FillCount, false);
