@@ -171,6 +171,11 @@ including the realized profit/loss, the commissions and the net result on exits.
 * The asset is built for **64-bit x86** Sierra Chart. If you build the study
   from source on macOS/Apple Silicon and Sierra Chart produces an
   `_arm64.dll`, use that file instead.
+* **Commission scope:** The study uses one all-in round-turn amount per study
+  instance. Separate entry/exit rates, per-order or percentage-based fees and
+  different rates per symbol are not supported. The manual commission affects
+  only the study's position size and its own G/V messages, not Sierra Chart's
+  Trade List or trade statistics; changes are not applied retroactively.
 * **Building from source:** copy `RewardRiskBracketOrders.cpp` into the
   `ACS_Source` folder, then *Analysis → Build Custom Studies DLL → File →
   Select Files → Build → Remote Build*. Sierra Chart writes the DLL into the

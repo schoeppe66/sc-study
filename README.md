@@ -219,6 +219,11 @@ currency for opening **and** closing one contract. When **Commission Source**
 is `Study Inputs`, this value replaces both Sierra Chart commission sources.
 It is never added on top of them, and an explicit `0` means commission-free.
 
+The commission model uses **one all-in round-turn amount per study instance**.
+That rate applies to every symbol traded through the study. Separate rates per
+symbol, separate entry/exit rates, per-order fees and percentage-based fees are
+not modelled.
+
 ### Position sizing
 
 The maximum loss is the total planned loss at the stop, including commissions:
